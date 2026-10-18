@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod document_io;
 mod external_watch;
 mod git_checkpoint;
 mod private_vault;
 mod startup;
 
+use document_io::replace_file;
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{SearcherBuilder, Sink, SinkMatch};
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::os::windows::process::CommandExt;
 use std::{
     borrow::Cow,
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{hash_map::DefaultHasher, BTreeMap},
     env, fs,
     hash::{Hash, Hasher},
@@ -675,8 +677,7 @@ fn save_calendar_events(
     }
     let body = serde_json::to_string_pretty(&events)
         .map_err(|err| format!("Could not serialize calendar events: {err}"))?;
-    fs::write(path, format!("{body}\n"))
-        .map_err(|err| format!("Could not save calendar events: {err}"))
+    write_note_atomically(&path, &format!("{body}\n"))
 }
 
 #[tauri::command]
@@ -703,24 +704,15 @@ fn read_note(state: tauri::State<AppState>, path: String) -> Result<NoteContent,
     })
 }
 
-#[tauri::command]
-fn save_note(
-    state: tauri::State<AppState>,
-    path: String,
-    body: String,
-) -> Result<NoteContent, String> {
-    ensure_private_path_ready(&state, &path)?;
-    let root = current_root(&state)?;
-    let resolved = resolve_document_path_for_write(&root, &path)?;
-    let abs = resolved.abs;
-    if !is_note_file(&abs) {
-        return Err("Only Markdown, Typst, TXT, CSV, and JSON files can be saved.".to_string());
-    }
-    if let Some(parent) = abs.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("Could not create folder: {err}"))?;
-    }
-    fs::write(&abs, body).map_err(|err| format!("Could not save note: {err}"))?;
-    read_note(state, path)
+fn note_with_body(root: &Path, resolved: &ResolvedDocumentPath, body: String) -> Result<NoteContent, String> {
+    let metadata = fs::metadata(&resolved.abs).map_err(|err| format!("Could not read metadata after save: {err}"))?;
+    Ok(NoteContent {
+        path: document_display_path(root, &resolved.abs, resolved.out_of_vault)?,
+        size: body.len() as u64,
+        body,
+        updated_at: modified_ms(&metadata),
+        out_of_vault: resolved.out_of_vault,
+    })
 }
 
 #[tauri::command]
@@ -738,7 +730,7 @@ fn save_note_as(
     ensure_private_path_ready(&state, &display)?;
     // The system save dialog handles confirmation when replacing a file.
     write_note_atomically(&resolved.abs, &body)?;
-    read_note(state, display)
+    note_with_body(&root, &resolved, body)
 }
 
 #[tauri::command]
@@ -751,23 +743,21 @@ fn save_note_if_unchanged(
     ensure_private_path_ready(&state, &path)?;
     let root = current_root(&state)?;
     let resolved = resolve_document_path_for_write(&root, &path)?;
-    let abs = resolved.abs;
+    let abs = &resolved.abs;
     if !is_note_file(&abs) {
         return Err("Only Markdown, Typst, TXT, CSV, and JSON files can be saved.".to_string());
     }
 
-    let current_body =
-        fs::read_to_string(&abs).map_err(|err| format!("Could not read note: {err}"))?;
-    if current_body != expected_body {
-        return Ok(SaveNoteResult::Conflict {
-            current: read_note(state, path)?,
-        });
+    match document_io::save_checked(&abs, &body, &expected_body)? {
+        document_io::SaveOutcome::Conflict(current) => Ok(SaveNoteResult::Conflict {
+            current: note_with_body(&root, &resolved, current)?,
+        }),
+        document_io::SaveOutcome::Saved => Ok(SaveNoteResult::Saved {
+            // Return the exact bytes this operation wrote. A read-back could
+            // accidentally acknowledge another program's intervening write.
+            note: note_with_body(&root, &resolved, body)?,
+        }),
     }
-
-    write_note_atomically(&abs, &body)?;
-    Ok(SaveNoteResult::Saved {
-        note: read_note(state, path)?,
-    })
 }
 
 #[tauri::command]
@@ -918,7 +908,7 @@ fn save_track_state(
     track_state.path = normalized;
     let body = serde_json::to_string_pretty(&track_state)
         .map_err(|err| format!("Could not serialize track state: {err}"))?;
-    fs::write(sidecar, body).map_err(|err| format!("Could not save track state: {err}"))
+    write_note_atomically(&sidecar, &body)
 }
 
 #[tauri::command]
@@ -951,9 +941,8 @@ fn write_track_merge_candidate(
         fs::create_dir_all(parent)
             .map_err(|err| format!("Could not create merge candidate folder: {err}"))?;
     }
-    fs::write(&candidate_abs, body)
-        .map_err(|err| format!("Could not write merge candidate: {err}"))?;
-    read_note(state, candidate_rel)
+    let copy = document_io::write_unique_copy(&candidate_abs, &body)?;
+    read_note(state, to_posix_relative(&root, &copy)?)
 }
 
 #[tauri::command]
@@ -975,8 +964,7 @@ fn create_note(
         parent_created = !parent.exists();
         fs::create_dir_all(parent).map_err(|err| format!("Could not create folder: {err}"))?;
     }
-    fs::write(&abs, body.unwrap_or_default())
-        .map_err(|err| format!("Could not create note: {err}"))?;
+    document_io::write_new(&abs, &body.unwrap_or_default())?;
     let display = document_display_path(&root, &abs, resolved.out_of_vault)?;
     let created_folder = if !resolved.out_of_vault {
         display
@@ -1109,7 +1097,7 @@ fn search_content(
 
     let root = current_root(&state)?;
     let private_ready = private_vault_is_ready(&state)?;
-    let files = match paths {
+    let mut files = match paths {
         Some(paths) if !paths.is_empty() => paths
             .into_iter()
             .filter(|path| private_ready || !private_vault::is_plaintext_relative_path(path))
@@ -1120,6 +1108,11 @@ fn search_content(
             .collect::<Vec<_>>(),
         _ => collect_note_files(&root, private_ready)?,
     };
+    // Search newest files first so the result limit retains the most recent matches.
+    files.sort_by_cached_key(|path| {
+        let updated_at = fs::metadata(path).as_ref().map(modified_ms).unwrap_or(0);
+        (Reverse(updated_at), path.clone())
+    });
 
     let mut matches = Vec::new();
     let max = limit.unwrap_or(80).clamp(1, 250);
@@ -2367,86 +2360,7 @@ fn to_posix_relative(root: &Path, abs: &Path) -> Result<String, String> {
 }
 
 fn write_note_atomically(path: &Path, body: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Could not resolve note folder.".to_string())?;
-    fs::create_dir_all(parent).map_err(|err| format!("Could not create folder: {err}"))?;
-
-    let temp = temp_note_path(path);
-    let write_result = (|| -> Result<(), String> {
-        {
-            let mut file = fs::File::create(&temp)
-                .map_err(|err| format!("Could not create temporary note file: {err}"))?;
-            use std::io::Write;
-            file.write_all(body.as_bytes())
-                .map_err(|err| format!("Could not write temporary note file: {err}"))?;
-            file.sync_all()
-                .map_err(|err| format!("Could not flush temporary note file: {err}"))?;
-        }
-        replace_file(&temp, path)
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    write_result
-}
-
-fn temp_note_path(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("note");
-    let stamp = now_ms();
-    let mut counter = 0u32;
-    loop {
-        let candidate = parent.join(format!(".{file_name}.{stamp}.{counter}.tmp"));
-        if !candidate.exists() {
-            return candidate;
-        }
-        counter += 1;
-    }
-}
-
-#[cfg(windows)]
-fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
-    let temp_wide = temp
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-    let target_wide = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect::<Vec<_>>();
-
-    let ok = unsafe {
-        MoveFileExW(
-            temp_wide.as_ptr(),
-            target_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(format!(
-            "Could not replace note: {}",
-            std::io::Error::last_os_error()
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-fn replace_file(temp: &Path, target: &Path) -> Result<(), String> {
-    fs::rename(temp, target).map_err(|err| format!("Could not replace note: {err}"))
+    document_io::write_atomic(path, body)
 }
 
 fn display_path(path: &Path) -> String {
@@ -2859,8 +2773,7 @@ mod profile_tests {
 fn write_profile_file(path: &Path, profile: &AppProfile) -> Result<(), String> {
     let payload = serde_json::to_string_pretty(profile)
         .map_err(|err| format!("Could not serialize profile.json: {err}"))?;
-    fs::write(path, format!("{payload}\n"))
-        .map_err(|err| format!("Could not write profile.json: {err}"))
+    write_note_atomically(path, &format!("{payload}\n"))
 }
 
 #[cfg(test)]
@@ -3027,7 +2940,6 @@ fn main() {
             read_calendar_events,
             save_calendar_events,
             read_note,
-            save_note,
             save_note_as,
             save_note_if_unchanged,
             compile_typst_preview,

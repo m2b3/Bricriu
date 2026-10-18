@@ -30,12 +30,17 @@ function harness(session = null) {
   const vault = { root: 'C:/vault', pathsCaseSensitive: false, git: { status: 'ready' },
     privateVault: { enabled: true, message: 'Private .h is locked.' } }
   const context = createContext({
+    fileMutationRef: { current: false },
+    vaultSessionRef: { current: 0 },
+    closingRef: { current: false }, savingPathsRef: { current: new Set() }, saveAsRunningRef: { current: false },
     vault, vaultRef: { current: vault }, privatePending: true, privatePendingRef: { current: true },
     privatePreparationIdRef: { current: 0 }, privateUnlockWaitersRef: { current: [] },
     deferredPrivateRestoreRef: { current: null }, tabsRef: { current: [] }, activeIdRef: { current: null },
     splitOpenRef: { current: false }, recentPathsRef: { current: [] },
+    touchedPathsRef: { current: new Set() }, setTouchedPaths() {},
     privatePassword: '', privatePasswordPath: '', privatePasswordOpen: false, privatePasswordBusy: false,
     contentQuery: '', contentUsesFileFilter: false, filteredFilePaths: [],
+    contentSearchVersionRef: { current: 0 },
     tabs: [], activeId: null, splitId: null, latestBodiesRef: { current: new Map() },
     profile: { persistRecentFiles: true, closeMarkdownBeforeTrack: false }, currentPathsCaseSensitive: false,
     PRIVATE_VAULT_PASSWORD_REQUIRED: 'PRIVATE_VAULT_PASSWORD_REQUIRED:', LAST_VAULT_KEY: 'last-vault',
@@ -234,4 +239,56 @@ test('public session updates retain deferred private tabs without resurrecting c
   assert.equal(result.fileQuery, 'new')
   assert.deepEqual(plain(context.withDeferredPrivateTabs(result, deferred)), result)
   assert.equal(context.withDeferredPrivateTabs(current, null), current)
+})
+
+test('switching vaults replaces cached text even when both vaults have the same relative filename', async () => {
+  const app = harness({ openTabs: [{ path: 'note.md', mode: 'markdown' }] })
+  const oldTab = { id: 'markdown:note.md', path: 'note.md', mode: 'markdown', body: 'old vault draft', savedBody: 'old baseline' }
+  app.context.tabs = app.context.tabsRef.current = [oldTab]
+  app.context.latestBodiesRef.current.set(oldTab.id, 'old vault draft')
+  app.context.touchedPathsRef.current.add('old-only.md')
+  const next = { ...app.context.vault, root: 'C:/other' }
+  await app.context.activateOpenedVault(next, next.root)
+  assert.equal(app.context.tabs[0].body, 'from disk')
+  assert.equal(app.context.latestBodiesRef.current.get(oldTab.id), 'from disk')
+  assert.equal(app.context.touchedPathsRef.current.size, 0)
+})
+
+test('late file reads from an old vault cannot add tabs to the newly activated vault', async () => {
+  for (const callback of ['openNote', 'openTrackNote', 'openCanvasNote']) {
+    const app = harness()
+    const invoke = app.context.invoke
+    let finish
+    app.context.invoke = async (command, payload) => command === 'read_note'
+      ? new Promise((resolve) => { finish = () => resolve({ path: 'old.md', body: 'old vault text' }) })
+      : invoke(command, payload)
+    const opening = app.context[callback]('old.md')
+    await tick()
+    assert.equal(typeof finish, 'function')
+    const next = { ...app.context.vault, root: 'C:/other' }
+    await app.context.activateOpenedVault(next, next.root)
+    finish()
+    assert.equal(await opening, false)
+    assert.equal(app.context.tabs.length, 0)
+  }
+})
+
+test('preference or optional checkpoint failures still activate the backend-selected vault safely', async () => {
+  for (const failure of ['preference', 'checkpoint']) {
+    const app = harness()
+    app.context.tabs = app.context.tabsRef.current = [{ id: 'markdown:old.md', path: 'old.md', body: 'old text' }]
+    if (failure === 'preference') app.context.localStorage.setItem = () => { throw new Error('Quota exceeded') }
+    const next = { ...app.context.vault, root: 'C:/other', privateVault: { enabled: false },
+      git: { status: failure === 'checkpoint' ? 'needsCheckpoint' : 'ready', message: 'Checkpoint required' } }
+    app.context.confirmAction = async () => true
+    const invoke = app.context.invoke
+    app.context.invoke = async (command, payload) => {
+      if (command === 'checkpoint_and_switch_inuse') throw new Error('Git identity missing')
+      return invoke(command, payload)
+    }
+    await app.context.activateOpenedVault(next, next.root)
+    assert.equal(app.context.vault.root, next.root)
+    assert.equal(app.context.tabs.length, 0)
+    assert.match(app.context.error, failure === 'preference' ? /could not be remembered/ : /checkpoint failed/)
+  }
 })

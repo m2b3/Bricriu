@@ -111,6 +111,16 @@
   margin: 0;
 }
 
+.preview-pane.markdown-preview li {
+  --preview-marker-color: currentColor;
+}
+
+.preview-pane.markdown-preview li::marker {
+  color: var(--preview-marker-color);
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
 /* Blank lines between Markdown items create paragraphs; tight lists stay compact. */
 .preview-pane.markdown-preview li + li > p:first-child {
   margin-top: 12px;

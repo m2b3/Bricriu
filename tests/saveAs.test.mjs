@@ -28,6 +28,11 @@ function harness({ path = 'nested/note.md', outside = false, mode = 'markdown', 
   const state = { tabs: [tab], activeId: tab.id, splitId: null, selected, calls: [], recent: [],
     touched: new Set(), expanded: new Set(), refreshes: 0, busy: false, error: null }
   const context = createContext({
+    fileMutationRef: { current: false },
+    savingPathsRef: { current: new Set() }, saveAsRunningRef: { current: false },
+    closingRef: { current: false }, pendingTabCloseIdsRef: { current: new Set() },
+    externalMonitorRef: { current: null }, lifecyclePending: false,
+    setLifecyclePending() {},
     vault: { root: 'C:\\vault', pathsCaseSensitive: false }, activeTab: tab, activeId: tab.id, splitId: null, busy: false,
     tabsRef: { current: state.tabs }, activeIdRef: { current: tab.id },
     latestBodiesRef: { current: new Map() }, saveAsRunningRef: { current: false },
@@ -52,7 +57,7 @@ function harness({ path = 'nested/note.md', outside = false, mode = 'markdown', 
     },
     async invoke(command, payload) {
       state.calls.push({ command, payload })
-      if (command === 'save_track_state') return
+      if (command === 'save_track_state') { if (state.trackFailure) throw state.trackFailure; return }
       assert.equal(command, 'save_note_as')
       if (state.failure) throw state.failure
       await state.duringWrite?.()
@@ -141,7 +146,35 @@ test('track copies save metadata only inside the vault, with external copies usi
     assert.equal(state.tabs[0].mode, outside ? 'markdown' : 'track')
     assert.equal(state.calls.some(({ command }) => command === 'save_track_state'), !outside)
     assert.equal(!!state.tabs[0].trackState, !outside)
+    if (outside) {
+      assert.equal(state.tabs.length, 2)
+      assert.equal(state.tabs[1].mode, 'track')
+      assert.ok(state.tabs[1].trackState)
+    }
   }
+})
+
+test('Track metadata edited during Save As remains dirty and is not replaced by the saved snapshot', async () => {
+  const { context, state, tab } = harness({ mode: 'track' })
+  state.duringWrite = () => {
+    state.tabs[0] = { ...state.tabs[0], trackState: { ...tab.trackState, comments: ['new comment'] } }
+    context.tabsRef.current = state.tabs
+  }
+  await context.saveAs()
+  assert.equal(state.error, null)
+  assert.deepEqual(state.tabs[0].trackState.comments, ['new comment'])
+  assert.equal(state.tabs[0].savedTrackState.comments, undefined)
+})
+
+test('a failed Track metadata export remains unsaved even when the Markdown copy succeeds', async () => {
+  const { context, state } = harness({ mode: 'track' })
+  state.trackFailure = new Error('metadata write failed')
+  await context.saveAs()
+  assert.match(state.error, /metadata could not be saved/)
+  const declaration = findNode((node) => ts.isVariableDeclaration(node) && node.name.getText(source) === 'isTabDirty')
+  const dirty = evaluate(declaration.initializer.arguments[0], context)
+  assert.equal(state.tabs[0].body, state.tabs[0].savedBody)
+  assert.equal(dirty(state.tabs[0]), true)
 })
 
 test('synced canvas and text views collapse to one text tab when saved outside', async () => {

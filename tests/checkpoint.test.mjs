@@ -28,6 +28,11 @@ function harness({ outside = false, dirty = true } = {}) {
   const state = { tabs: [tab], disk: 'saved', vault: { root: '/vault', git }, touched: new Set(),
     commands: [], busy: false, error: null, notice: null }
   const context = createContext({
+    fileMutationRef: { current: false },
+    savingPathsRef: { current: new Set() }, saveAsRunningRef: { current: false },
+    closingRef: { current: false }, pendingTabCloseIdsRef: { current: new Set() },
+    lifecyclePending: false,
+    setLifecyclePending() {},
     tabs: state.tabs, vault: state.vault, touchedPaths: state.touched, privatePending: false,
     tabsRef: { current: state.tabs }, touchedPathsRef: { current: state.touched },
     checkpointRunningRef: { current: false }, latestBodiesRef: { current: new Map() },
@@ -225,4 +230,49 @@ test('manual and periodic checkpoints cannot overlap; changes during commit stay
   await pending
   assert.equal(state.touched.has('other.md'), true)
   assert.equal(state.busy, false)
+})
+
+test('overlapping saves to the same document cannot acknowledge or overwrite newer editor text', async () => {
+  const { state, context, tab } = harness()
+  let finish
+  state.afterSave = () => new Promise((resolve) => { finish = resolve })
+  const first = context.saveTab(tab)
+  await tick()
+  context.latestBodiesRef.current.set(tab.id, 'new edit while saving')
+  assert.equal(await context.saveTab(tab), false)
+  assert.equal(state.commands.filter(({ command }) => command === 'save_note_if_unchanged').length, 1)
+  finish()
+  await first
+  assert.equal(context.latestTabBody(state.tabs[0]), 'new edit while saving')
+  assert.equal(state.tabs[0].savedBody, 'edited')
+  state.afterSave = undefined
+  assert.equal(await context.saveTab(tab), true)
+  assert.equal(state.disk, 'new edit while saving')
+})
+
+test('an old autosave timer cannot write a tab after it was closed', async () => {
+  const { state, context, tab } = harness()
+  context.setTabs([])
+  assert.equal(await context.saveTab(tab), false)
+  assert.equal(state.commands.length, 0)
+})
+
+test('periodic checkpoints do not write Track metadata for unsaved or conflicted documents', async () => {
+  for (const dirty of [true, false]) {
+    const { state, context, tab } = harness({ dirty })
+    Object.assign(tab, { mode: 'track', trackState: { comments: ['local comment'] },
+      externalStatus: dirty ? undefined : 'changed' })
+    context.setTouchedPaths(new Set([tab.path]))
+    await context.checkpointNow()
+    assert.deepEqual(state.commands.map(({ command }) => command), ['checkpoint_inuse'])
+    assert.equal(state.disk, 'saved')
+  }
+})
+
+test('a vault checkpoint leaves a clean but conflicted Track sidecar untouched', async () => {
+  const { state, context, tab } = harness({ dirty: false })
+  Object.assign(tab, { mode: 'track', trackState: { comments: ['local comment'] }, externalStatus: 'changed' })
+  await context.checkpointVaultNow()
+  assert.deepEqual(state.commands.map(({ command }) => command), ['checkpoint_vault'])
+  assert.equal(tab.externalStatus, 'changed')
 })

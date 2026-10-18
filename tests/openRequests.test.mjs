@@ -26,9 +26,12 @@ const tick = () => new Promise((resolve) => setImmediate(resolve))
 function harness({ vault = { root: 'C:/vault' }, tabs = [], requests = [] } = {}) {
   const calls = []
   const context = createContext({
+    fileMutationRef: { current: false },
+    vaultSessionRef: { current: 0 },
+    closingRef: { current: false }, savingPathsRef: { current: new Set() }, saveAsRunningRef: { current: false },
     profileLoaded: true, openRequestsPending: true, busy: false, startupNote: null,
     openRequestFetchingRef: { current: false }, startupNoteOpeningRef: { current: false },
-    vault, vaultRef: { current: vault }, tabs, privatePending: false,
+    vault, vaultRef: { current: vault }, tabs, tabsRef: { current: tabs }, privatePending: false,
     deferredPrivateRestoreRef: { current: null }, latestBodiesRef: { current: new Map() },
     error: null, selected: null, focus: 0,
     LAST_VAULT_KEY: 'last-vault', localStorage: { getItem: () => 'C:/vault' },
@@ -50,7 +53,7 @@ function harness({ vault = { root: 'C:/vault' }, tabs = [], requests = [] } = {}
     setBusy(value) { context.busy = value },
     setStartupNote(value) { context.startupNote = value },
     setError(value) { context.error = value },
-    setTabs(update) { context.tabs = update(context.tabs) },
+    setTabs(update) { context.tabs = update(context.tabs); context.tabsRef.current = context.tabs },
     selectTabInPane(id) { context.selected = id },
     setEditorFocusRequest(update) { context.focus = update(context.focus) },
     async activateOpenedVault(value) { calls.push('activate'); context.vault = value; context.vaultRef.current = value },
@@ -203,4 +206,30 @@ test('plain-text documents retain their Save As extensions and disable Markdown 
   context.pathRef.current = 'note.md'
   assert.equal(command({}), true)
   assert.equal(transformed, 1)
+})
+
+test('opening a canonical alias cannot replace an existing dirty tab with disk contents', async () => {
+  const edited = { id: 'note.md:markdown', path: 'note.md', mode: 'markdown', body: 'unsaved work', savedBody: 'old' }
+  const app = harness({ tabs: [edited] })
+  app.context.invoke = async () => ({ path: 'note.md', body: 'disk content', outOfVault: false })
+  assert.equal(await app.context.openNote('C:/vault/note.md', null, 'main', true), true)
+  assert.equal(app.context.tabs.length, 1)
+  assert.equal(app.context.tabs[0], edited)
+  assert.equal(app.context.tabs[0].body, 'unsaved work')
+})
+
+test('a second concurrent read cannot replace edits made after the first open finished', async () => {
+  const app = harness()
+  const reads = []
+  app.context.invoke = () => new Promise((resolve) => reads.push(resolve))
+  const first = app.context.openNote('note.md', null, 'main', true)
+  const second = app.context.openNote('note.md', null, 'main', true)
+  await tick()
+  reads[0]({ path: 'note.md', body: 'disk', outOfVault: false })
+  await first
+  app.context.tabs[0].body = 'edited before second read completed'
+  reads[1]({ path: 'note.md', body: 'disk', outOfVault: false })
+  await second
+  assert.equal(app.context.tabs.length, 1)
+  assert.equal(app.context.tabs[0].body, 'edited before second read completed')
 })

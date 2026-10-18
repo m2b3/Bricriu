@@ -9,6 +9,7 @@ import { scrollPreviewToLine, type PreviewFollowRequest } from './sourceNavigati
 type PreviewEnvironment = {
   headingAnchorsByLine: Record<number, string>
   sourceLines: number[]
+  markerColorsByLine: Record<number, string>
 }
 
 const markdownRenderer = MarkdownIt({
@@ -43,11 +44,15 @@ markdownRenderer.core.ruler.after('inline', 'heading_anchors', (state) => {
 })
 
 markdownRenderer.core.ruler.after('heading_anchors', 'preview_source_lines', (state) => {
-  const { sourceLines } = state.env as PreviewEnvironment
+  const { sourceLines, markerColorsByLine } = state.env as PreviewEnvironment
   for (const token of state.tokens) {
     if (!token.block || !token.map || token.hidden || token.type === 'inline') continue
     token.attrSet('data-source-line', String(sourceLines[token.map[0]]))
     token.attrSet('data-source-end', String(sourceLines[token.map[1] - 1] + 1))
+    const markerColor = markerColorsByLine[sourceLines[token.map[0]]]
+    if (token.type === 'list_item_open' && markerColor) {
+      token.attrSet('style', `--preview-marker-color: ${markerColor}`)
+    }
   }
 })
 
@@ -259,7 +264,7 @@ export function renderMarkdownPreview(markdown: string, notePaths: string[], sou
   const headingAnchorsByLine = Object.fromEntries(
     collectMarkdownHeadings(markdown).map((heading) => [heading.line, heading.slug])
   )
-  return markdownRenderer.render(prepared.markdown, { headingAnchorsByLine, sourceLines: prepared.sourceLines })
+  return markdownRenderer.render(prepared.markdown, { headingAnchorsByLine, ...prepared })
     .replace(/<p([^>]*)>@@NZHTML(\d+)@@<\/p>/g, (_match, attributes: string, index: string) => {
       const snippet = snippets[Number(index)] ?? ''
       // Standalone callout/wiki placeholders replace the paragraph; preserve
@@ -281,11 +286,12 @@ function pushPreviewBlockHtml(out: string[], html: string, snippets: string[]): 
   out.push('')
 }
 
-function preprocessPreviewMarkdown(markdown: string, notePaths: string[], sourcePath: string | null, snippets: string[]): { markdown: string; sourceLines: number[] } {
+function preprocessPreviewMarkdown(markdown: string, notePaths: string[], sourcePath: string | null, snippets: string[]): { markdown: string; sourceLines: number[]; markerColorsByLine: Record<number, string> } {
   const normalizedMarkdown = markdown.replace(/\r\n/g, '\n')
   const lines = normalizedMarkdown.split('\n')
   const colorSpans = findColorSpans(normalizedMarkdown)
   const suppressedColorSpanStarts = new Set<number>()
+  const markerColorsByLine: Record<number, string> = {}
   const out: Array<{ text: string; line: number }> = []
   let codeFence: CodeFence | null = null
   let lineStart = 0
@@ -310,7 +316,8 @@ function preprocessPreviewMarkdown(markdown: string, notePaths: string[], source
     }
 
     suppressInlineCodeColorSpans(line, lineStart, colorSpans, suppressedColorSpanStarts)
-    const renderedLine = renderColorMarkupOnLine(line, lineStart, colorSpans, suppressedColorSpanStarts, snippets)
+    const { text: renderedLine, markerColor } = renderColorMarkupOnLine(line, lineStart, colorSpans, suppressedColorSpanStarts, snippets)
+    if (markerColor) markerColorsByLine[sourceLine] = markerColor
     const callout = renderedLine.match(/^\s*>\s*\[!([A-Za-z][A-Za-z0-9_-]*)\]\s*(.*)$/)
     if (callout) {
       const kind = escapeHtml(callout[1].toLowerCase())
@@ -351,7 +358,7 @@ function preprocessPreviewMarkdown(markdown: string, notePaths: string[], source
   }
   if (calloutOpen) closed.push({ text: htmlPlaceholder('</div>', snippets), line: lines.length - 1 })
 
-  return { markdown: closed.map(({ text }) => text).join('\n'), sourceLines: closed.map(({ line }) => line) }
+  return { markdown: closed.map(({ text }) => text).join('\n'), sourceLines: closed.map(({ line }) => line), markerColorsByLine }
 }
 
 function renderColorMarkupOnLine(
@@ -360,12 +367,12 @@ function renderColorMarkupOnLine(
   spans: ColorMarkupSpan[],
   suppressedSpanStarts: Set<number>,
   snippets: string[]
-): string {
+): { text: string; markerColor?: string } {
   const lineEnd = lineStart + line.length
   const relevantSpans = spans.filter((span) => (
     !suppressedSpanStarts.has(span.from) && span.from < lineEnd && span.to > lineStart
   ))
-  if (relevantSpans.length === 0) return line
+  if (relevantSpans.length === 0) return { text: line }
 
   const removed = new Set<number>()
   const insertions = new Map<number, string[]>()
@@ -381,16 +388,34 @@ function renderColorMarkupOnLine(
   for (const span of relevantSpans) {
     removeRange(span.from - lineStart, span.textFrom - lineStart)
     removeRange(span.textTo - lineStart, span.to - lineStart)
+  }
 
-    const contentFrom = Math.max(0, span.textFrom - lineStart)
+  // Keep block syntax outside inline spans, including on the first line of a
+  // selection that wraps an entire list. Track original positions for edits.
+  const positions: number[] = []
+  let plainLine = ''
+  for (let index = 0; index < line.length; index += 1) {
+    if (removed.has(index)) continue
+    positions.push(index)
+    plainLine += line[index]
+  }
+  const bodyFrom = positions[markdownBlockPrefixLength(plainLine)] ?? line.length
+  const bodyTo = (positions[plainLine.trimEnd().length - 1] ?? -1) + 1
+  let markerColor: string | undefined
+
+  for (const span of relevantSpans) {
+    const contentFrom = Math.max(bodyFrom, span.textFrom - lineStart)
     const contentTo = Math.min(line.length, span.textTo - lineStart)
     if (contentFrom >= contentTo) continue
 
-    const selectedText = line.slice(contentFrom, contentTo)
-    const blockPrefixLength = contentFrom === 0 ? markdownBlockPrefixLength(selectedText) : 0
+    // A partial word/phrase should not change the list marker. Styling only the
+    // marker also avoids passing a parent's color to uncolored nested items.
+    if (contentFrom === bodyFrom && contentTo >= bodyTo && bodyFrom < bodyTo) {
+      markerColor = span.color
+    }
     const color = escapeHtml(span.color)
     insertAt(
-      contentFrom + blockPrefixLength,
+      contentFrom,
       htmlPlaceholder(`<span class="preview-color" style="color: ${color}" data-markdown-color="${color}">`, snippets)
     )
     insertAt(contentTo, htmlPlaceholder('</span>', snippets))
@@ -401,7 +426,7 @@ function renderColorMarkupOnLine(
     rendered += (insertions.get(index) ?? []).join('')
     if (index < line.length && !removed.has(index)) rendered += line[index]
   }
-  return rendered
+  return { text: rendered, markerColor }
 }
 
 function suppressColorSpansStartingOnLine(
@@ -449,7 +474,7 @@ function suppressInlineCodeColorSpans(
 }
 
 function markdownBlockPrefixLength(source: string): number {
-  let offset = source.match(/^ {0,3}/)?.[0].length ?? 0
+  let offset = source.match(/^[ \t]*/)?.[0].length ?? 0
 
   while (true) {
     const quote = source.slice(offset).match(/^>\s?/)?.[0]

@@ -52,6 +52,11 @@ function harness({ dirty = true, latestBody } = {}) {
     return answer.promise
   })
   const context = createContext({
+    fileMutationRef: { current: false },
+    savingPathsRef: { current: new Set() }, saveAsRunningRef: { current: false },
+    pendingTabCloseIdsRef: { current: new Set() },
+    externalMonitorRef: { current: null }, lifecyclePending: false,
+    setLifecyclePending() {},
     confirmDialog: confirm,
     tabsRef: { current: state.tabs },
     latestBodiesRef: { current: new Map(latestBody === undefined ? [] : [[tab.id, latestBody]]) },
@@ -78,7 +83,8 @@ function harness({ dirty = true, latestBody } = {}) {
     async finalizeBeforeClose() { state.finalized += 1 },
     appWindow: { async destroy() { state.destroyed += 1 } }
   })
-  for (const name of ['latestTabBody', 'isTabDirty', 'confirmAction', 'closeTab']) {
+  context.documentRevision = evaluate(findNode((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'documentRevision'), context)
+  for (const name of ['latestTabBody', 'isTabDirty', 'confirmAction', 'confirmDiscardTabs', 'closeTab']) {
     context[name] = callback(name, context)
   }
   const onClose = findNode((node) => ts.isCallExpression(node)
@@ -116,8 +122,11 @@ function paneDocumentButton(pane, context) {
   const attribute = (node, name) => node.attributes.properties.find((attr) => attr.name?.getText(source) === name)?.initializer
   const button = findNode((node) => ts.isJsxOpeningElement(node)
     && node.tagName.getText(source) === 'button'
-    && attribute(node, 'aria-label')?.text === `Close document in ${pane} pane`)
+    && attribute(node, 'aria-label')?.getText(source).includes(`Close document in ${pane} pane`))
   assert.ok(button)
+  const label = attribute(button, 'aria-label')
+  assert.equal(ts.isJsxExpression(label) ? evaluate(label.expression, context) : label.text,
+    `Close document in ${pane} pane`)
   return {
     click: evaluate(attribute(button, 'onClick').expression, context),
     disabled: () => evaluate(attribute(button, 'disabled').expression, context)
@@ -349,4 +358,113 @@ test('closing the window cannot bypass a pending tab confirmation', async () => 
 test('the desktop capability permits the native confirmation command', () => {
   const capability = JSON.parse(readFileSync(new URL('../src-tauri/capabilities/default.json', import.meta.url), 'utf8'))
   assert.ok(capability.permissions.includes('dialog:allow-message'))
+})
+
+test('an unresolved disk change requires explicit discard even when the buffer is not dirty', async () => {
+  for (const externalStatus of ['changed', 'deleted', 'unavailable']) {
+    const { state, context, prompts, tab } = harness({ dirty: false })
+    tab.externalStatus = externalStatus
+    const closing = context.closeTab(tab.id)
+    assert.equal(prompts.length, 1)
+    assert.match(prompts[0].payload.message, /unresolved change or deletion/)
+    prompts[0].resolve('Keep editing')
+    await closing
+    assert.equal(state.tabs.length, 2)
+  }
+})
+
+test('edits made while a discard confirmation is open invalidate that consent', async () => {
+  const { state, context, prompts, tab } = harness()
+  const closing = context.closeTab(tab.id)
+  context.latestBodiesRef.current.set(tab.id, 'typed after the question')
+  prompts[0].resolve('Discard changes')
+  await closing
+  assert.equal(state.tabs.length, 2)
+  assert.equal(context.latestTabBody(tab), 'typed after the question')
+  assert.match(state.error, /changed while confirmation/)
+})
+
+test('app shutdown checks unresolved clean tabs and keeps the app open on cancellation', async () => {
+  const { state, context, prompts, tab } = harness({ dirty: false })
+  tab.externalStatus = 'changed'
+  const closing = context.onCloseRequested({ preventDefault() {} })
+  assert.equal(prompts.length, 1)
+  assert.match(prompts[0].payload.message, /Save As/)
+  prompts[0].resolve('Keep editing')
+  await closing
+  assert.equal(state.finalized, 0)
+  assert.equal(state.destroyed, 0)
+})
+
+test('changes during final shutdown work cancel destruction even after discard was approved', async () => {
+  const { state, context, prompts, tab } = harness()
+  context.finalizeBeforeClose = async () => {
+    context.latestBodiesRef.current.set(tab.id, 'newer text during checkpoint')
+  }
+  const closing = context.onCloseRequested({ preventDefault() {} })
+  prompts[0].resolve('Discard changes')
+  await closing
+  assert.equal(state.destroyed, 0)
+  assert.match(state.error, /changed during shutdown/)
+})
+
+test('tab closing and app shutdown cannot race an in-flight write', async () => {
+  const { state, context, prompts, tab } = harness({ dirty: false })
+  context.savingPathsRef.current.add(tab.path)
+  await context.closeTab(tab.id)
+  await context.onCloseRequested({ preventDefault() {} })
+  assert.equal(state.tabs.length, 2)
+  assert.equal(state.destroyed, 0)
+  assert.equal(prompts.length, 0)
+  assert.match(state.error, /save is still in progress/)
+})
+
+test('a Track metadata-only change counts as unsaved work when closing', async () => {
+  const { state, context, prompts, tab } = harness({ dirty: false })
+  tab.mode = 'track'
+  tab.trackState = { snapshots: [], comments: [] }
+  context.setTouchedPaths = () => {}
+  const change = callback('updateTrackState', context)
+  change(tab.id, { snapshots: [], comments: ['important comment'] })
+  assert.equal(context.isTabDirty(state.tabs[0]), true)
+  const closing = context.closeTab(tab.id)
+  prompts[0].resolve('Keep editing')
+  await closing
+  assert.equal(state.tabs.length, 2)
+})
+
+test('switching vaults asks before discarding buffers and cancellation makes no vault request', async () => {
+  const { state, context, prompts, tab } = harness()
+  const commands = []
+  Object.assign(context, {
+    vaultPath: 'C:/other-vault', vault: { root: 'C:/current-vault' },
+    async invoke(command) { commands.push(command) },
+    async activateOpenedVault() { throw new Error('A cancelled switch must not activate a vault') }
+  })
+  const switching = callback('openVault', context)()
+  prompts[0].resolve('Keep editing')
+  await switching
+  assert.equal(commands.length, 0)
+  assert.equal(state.tabs[0], tab)
+  assert.equal(context.closingRef.current, false)
+})
+
+test('switching vaults stops if an autosave starts while the folder chooser is open', async () => {
+  const { state, context, prompts, tab } = harness({ dirty: false })
+  const commands = []
+  Object.assign(context, {
+    vaultPath: '', vault: { root: 'C:/current-vault' }, setVaultPath() {},
+    async openFileDialog() {
+      context.savingPathsRef.current.add(tab.path)
+      return 'C:/other-vault'
+    },
+    async invoke(command) { commands.push(command) },
+    async activateOpenedVault() { throw new Error('A pending save must prevent vault activation') }
+  })
+  await callback('openVault', context)()
+  assert.equal(commands.length, 0)
+  assert.equal(prompts.length, 0)
+  assert.equal(state.tabs[0], tab)
+  assert.equal(context.closingRef.current, false)
+  assert.match(state.error, /current save/)
 })

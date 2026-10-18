@@ -5,14 +5,16 @@ import { createContext, runInContext } from 'node:vm'
 import { EditorSelection, EditorState } from '@codemirror/state'
 import { commonmarkLanguage, markdown } from '@codemirror/lang-markdown'
 import ts from 'typescript'
+import { escapeColorSpanText, findColorSpans } from '../src/markdown/colorMarkup.ts'
+import { renderMarkdownPreview } from '../src/preview/MarkdownPreview.tsx'
 
 // Run the actual editor commands against CodeMirror state without a WebView.
 const source = ts.createSourceFile('main.tsx',
   readFileSync(new URL('../src/main.tsx', import.meta.url), 'utf8'),
   ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-const context = createContext({ EditorSelection, commonmarkLanguage })
+const context = createContext({ EditorSelection, commonmarkLanguage, escapeColorSpanText, findColorSpans })
 for (const name of ['formatMarkdownListSelection', 'parseMarkdownListLine',
-  'renumberMarkdownOrderedLists', 'indentColumn', 'continueMarkdownList']) {
+  'renumberMarkdownOrderedLists', 'indentColumn', 'continueMarkdownList', 'buildApplyColorChanges']) {
   const declaration = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name)
   assert.ok(declaration, `Missing editor command: ${name}`)
   runInContext(ts.transpileModule(declaration.getText(source), {
@@ -88,4 +90,69 @@ test('a selection ending at the next line leaves that line unformatted', () => {
   const view = editor(doc, 0, doc.indexOf('Leave'))
   context.formatMarkdownListSelection(view, 'numbered')
   assert.equal(view.state.doc.toString(), '1. first\n\n2. second\nLeave this line alone')
+})
+
+function previewItems(markdown) {
+  const html = renderMarkdownPreview(markdown, [], 'note.md')
+  assert.doesNotMatch(html, /@@NZHTML|\{color:/)
+  return [...html.matchAll(/<li\b([^>]*)>/g)].map(([, attributes]) => ({
+    line: Number(attributes.match(/data-source-line="(\d+)"/)?.[1]),
+    color: attributes.match(/style="--preview-marker-color: ([^"]+)"/)?.[1] ?? null
+  }))
+}
+
+test('applying Color to an entire numbered list preserves its structure and colors every number', () => {
+  const doc = '3. first\n4. second\n5. third'
+  const view = editor(doc)
+  view.dispatch({ changes: context.buildApplyColorChanges(doc, [{ from: 0, to: doc.length }], 'red') })
+  const markdown = view.state.doc.toString()
+  assert.deepEqual(previewItems(markdown), [
+    { line: 0, color: 'red' }, { line: 1, color: 'red' }, { line: 2, color: 'red' }
+  ])
+  assert.match(renderMarkdownPreview(markdown, []), /<ol start="3"/)
+})
+
+test('whole item colors work with loose lists, both number delimiters, and CRLF', () => {
+  for (const delimiter of ['.', ')']) {
+    for (const newline of ['\n', '\r\n']) {
+      const markdown = [`1${delimiter} {color:red|first}`, '', `2${delimiter} {color:#008800|second}  `].join(newline)
+      assert.deepEqual(previewItems(markdown), [{ line: 0, color: 'red' }, { line: 2, color: '#008800' }])
+    }
+  }
+})
+
+test('whole-list color includes nested numbers and bullets without flattening the lists', () => {
+  const markdown = '{color:purple|1. parent\n    1. child\n        - bullet\n2. next}'
+  assert.deepEqual(previewItems(markdown), [0, 1, 2, 3].map((line) => ({ line, color: 'purple' })))
+  const html = renderMarkdownPreview(markdown, [])
+  assert.equal((html.match(/<ol\b/g) ?? []).length, 2)
+  assert.equal((html.match(/<ul\b/g) ?? []).length, 1)
+})
+
+test('a parent item color stays off uncolored children and neighboring items', () => {
+  assert.deepEqual(previewItems('1. {color:red|parent}\n   1. plain child\n   2. {color:blue|colored child}\n2. plain sibling'), [
+    { line: 0, color: 'red' }, { line: 1, color: null }, { line: 2, color: 'blue' }, { line: 3, color: null }
+  ])
+})
+
+test('partial and mixed text colors leave the number unchanged', () => {
+  for (const item of ['{color:red|first} rest', 'first {color:red|rest}', '{color:red|first} {color:blue|rest}']) {
+    assert.deepEqual(previewItems(`1. ${item}`), [{ line: 0, color: null }])
+  }
+})
+
+test('quoted lists and color wrappers on separate lines preserve marker colors and source locations', () => {
+  assert.deepEqual(previewItems('> {color:green|1. first\n> 2. second}'), [
+    { line: 0, color: 'green' }, { line: 1, color: 'green' }
+  ])
+  assert.deepEqual(previewItems('{color:green|\n1. first\n2. second\n}'), [
+    { line: 1, color: 'green' }, { line: 2, color: 'green' }
+  ])
+})
+
+test('literal color markup and invalid colors do not style list markers', () => {
+  const html = renderMarkdownPreview('1. `{color:red|code}`\n2. \\{color:red|escaped}\n3. {color:red;display:none|invalid}\n\n```md\n{color:red|1. example}\n```', [])
+  assert.doesNotMatch(html, /--preview-marker-color|class="preview-color"/)
+  assert.match(html, /<code>\{color:red\|code\}<\/code>/)
+  assert.equal((html.match(/<li\b/g) ?? []).length, 3)
 })

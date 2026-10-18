@@ -334,23 +334,47 @@ fn preserve_plaintext_changes(root: &Path, password: &str) -> Result<bool, Strin
         return Ok(false);
     }
 
-    let empty_source;
-    let source = if private.is_dir() {
-        private.as_path()
-    } else {
-        empty_source = unique_temp_dir("notesproject-private-empty")?;
-        empty_source.as_path()
-    };
-
+    // Archive and baseline must describe the same immutable copy. Otherwise an
+    // edit during compression could enter .horig without entering the archive.
+    let snapshot = unique_temp_dir("notesproject-private-snapshot")?;
+    if private.is_dir() {
+        if let Err(err) = copy_directory(&private, &snapshot) {
+            let _ = fs::remove_dir_all(&snapshot);
+            return Err(err);
+        }
+    }
+    let source = snapshot.as_path();
     let temp_archive = unique_sibling_path(root, ".h.zip.notesproject-tmp");
     let result = (|| {
+        let previous_archive = if archive.exists() {
+            let bytes = fs::read(&archive).map_err(|err| format!("Could not read private archive: {err}"))?;
+            let archived = unique_temp_dir("notesproject-private-compare")?;
+            let comparison = (|| {
+                extract_encrypted_archive(&archive, &archived, password)?;
+                let unchanged_archive = baseline.is_dir() && directories_equal(&archived, &baseline)?;
+                if !unchanged_archive && !directories_equal(&archived, source)? {
+                    return Err("Both the private working copy and encrypted archive may have changed. Synchronization stopped; both versions have been kept. Reconcile them before checkpointing.".to_string());
+                }
+                Ok(())
+            })();
+            let _ = fs::remove_dir_all(&archived);
+            comparison?;
+            Some(bytes)
+        } else { None };
         write_encrypted_archive(source, &temp_archive, password)?;
+        // Hooks or sync software may have replaced the archive during compression.
+        let current_archive = match fs::read(&archive) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("Could not recheck private archive: {err}")),
+        };
+        if current_archive != previous_archive {
+            return Err("Private archive changed during synchronization. Both versions have been kept; retry after reconciliation.".to_string());
+        }
         replace_file(&temp_archive, &archive)?;
         replace_baseline_from(source, &baseline)
     })();
-    if source != private {
-        let _ = fs::remove_dir_all(source);
-    }
+    let _ = fs::remove_dir_all(&snapshot);
     if result.is_err() {
         let _ = fs::remove_file(&temp_archive);
     }
@@ -645,14 +669,28 @@ fn replace_directory_from(source: &Path, destination: &Path) -> Result<(), Strin
     let staged = unique_sibling_path(parent, &format!("{name}.notesproject-new"));
     copy_directory(source, &staged)?;
 
-    if destination.exists() {
-        fs::remove_dir_all(destination)
-            .map_err(|err| format!("Could not replace private folder: {err}"))?;
+    install_staged_directory(&staged, destination)
+}
+
+fn install_staged_directory(staged: &Path, destination: &Path) -> Result<(), String> {
+    let parent = destination.parent().ok_or("Could not resolve private folder parent.")?;
+    let name = destination.file_name().and_then(|name| name.to_str()).unwrap_or("private");
+    // Keep the previous directory until the replacement has actually succeeded.
+    // This prefix remains covered by the existing private Git exclusions.
+    let backup = unique_sibling_path(parent, &format!("{name}.notesproject-new-backup"));
+    let had_previous = destination.exists();
+    if had_previous {
+        fs::rename(destination, &backup).map_err(|err| format!("Could not preserve previous private folder: {err}"))?;
     }
-    if let Err(err) = fs::rename(&staged, destination) {
-        let _ = fs::remove_dir_all(&staged);
-        return Err(format!("Could not install private folder: {err}"));
+    if let Err(err) = fs::rename(staged, destination) {
+        if had_previous {
+            fs::rename(&backup, destination).map_err(|restore| format!(
+                "Could not install private folder: {err}. Previous copy is preserved at {} but restoring it failed: {restore}", backup.display()
+            ))?;
+        }
+        return Err(format!("Could not install private folder; previous copy preserved: {err}"));
     }
+    if had_previous { let _ = fs::remove_dir_all(&backup); }
     Ok(())
 }
 
@@ -1191,7 +1229,13 @@ fn unique_temp_dir(prefix: &str) -> Result<PathBuf, String> {
             std::process::id(),
             timestamp()
         ));
-        match fs::create_dir(&candidate) {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(format!("Could not create private temporary folder: {err}")),
@@ -1335,6 +1379,37 @@ mod tests {
             fs::read_to_string(root.join(BASELINE_DIR).join("secret.md")).unwrap(),
             "v2"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conflicting_private_archive_and_working_edits_are_both_preserved() {
+        let root = test_root("two-writers");
+        let private = root.join(PRIVATE_DIR);
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("secret.md"), "baseline").unwrap();
+        preserve_plaintext_changes(&root, "password").unwrap();
+        let external = root.join("external-copy");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("secret.md"), "remote changes").unwrap();
+        write_encrypted_archive(&external, &root.join(ARCHIVE_FILE), "password").unwrap();
+        let archive = fs::read(root.join(ARCHIVE_FILE)).unwrap();
+        fs::write(private.join("secret.md"), "local changes").unwrap();
+        assert!(preserve_plaintext_changes(&root, "password").unwrap_err().contains("both versions"));
+        assert_eq!(fs::read(root.join(ARCHIVE_FILE)).unwrap(), archive);
+        assert_eq!(fs::read_to_string(private.join("secret.md")).unwrap(), "local changes");
+        assert_eq!(fs::read_to_string(root.join(BASELINE_DIR).join("secret.md")).unwrap(), "baseline");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_private_directory_install_restores_the_previous_copy() {
+        let root = test_root("directory-rollback");
+        let private = root.join(PRIVATE_DIR);
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("secret.md"), "keep this").unwrap();
+        assert!(install_staged_directory(&root.join("missing-stage"), &private).is_err());
+        assert_eq!(fs::read_to_string(private.join("secret.md")).unwrap(), "keep this");
         fs::remove_dir_all(root).unwrap();
     }
 

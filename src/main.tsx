@@ -49,7 +49,7 @@ import katex from 'katex'
 import { renderCanvasMarkdown } from './canvas/canvasMarkdown'
 import { escapeColorSpanText, findColorSpans, isSafeEditorColor } from './markdown/colorMarkup'
 import { collectMarkdownHeadings, findHeadingOffset, slugifyHeading } from './markdown/headings'
-import { markdownToTiptap } from './track/markdown'
+import { markdownToTiptap, tiptapToMarkdown } from './track/markdown'
 import { resolveWikiDocumentPath } from './wikiPaths'
 import { createExternalChangeMonitor } from './externalChanges'
 import { applyAppearance, MAX_THEME_BYTES, parseThemeFile, readAppearance, saveAppearance, type Appearance, type AppTheme } from './appearance'
@@ -205,6 +205,7 @@ type OpenTab = {
   updatedAt: number
   size: number
   trackState?: TrackState
+  savedTrackState?: TrackState | null
   externalStatus?: 'changed' | 'deleted' | 'unavailable'
   outOfVault?: boolean
 }
@@ -374,6 +375,7 @@ function App(): JSX.Element {
   const [contentMatches, setContentMatches] = useState<ContentMatch[]>([])
   const [backlinks, setBacklinks] = useState<BacklinkMatch[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
+  const [searchExpanded, setSearchExpanded] = useState<Set<string>>(() => new Set())
   const [pinnedPaths, setPinnedPaths] = useState<Set<string>>(() => new Set())
   const [recentPaths, setRecentPaths] = useState<string[]>([])
   const [searchRevealedFolders, setSearchRevealedFolders] = useState<Set<string>>(() => new Set())
@@ -424,6 +426,7 @@ function App(): JSX.Element {
   const newNoteInputRef = useRef<HTMLInputElement | null>(null)
   const saveAsRunningRef = useRef(false)
   const tabsRef = useRef<OpenTab[]>([])
+  const contentSearchVersionRef = useRef(0)
   const latestBodiesRef = useRef<Map<string, string>>(new Map())
   const activeIdRef = useRef<string | null>(null)
   const activePathRef = useRef<string | null>(null)
@@ -440,12 +443,16 @@ function App(): JSX.Element {
   const contentUsesFileFilterRef = useRef(false)
   const touchedPathsRef = useRef<Set<string>>(new Set())
   const vaultRef = useRef<VaultInfo | null>(null)
+  const vaultSessionRef = useRef(0)
   const privatePendingRef = useRef(false)
   const privatePreparationIdRef = useRef(0)
   const privateUnlockWaitersRef = useRef<Array<(unlocked: boolean) => void>>([])
   const deferredPrivateRestoreRef = useRef<DeferredPrivateRestore | null>(null)
   const checkpointRunningRef = useRef(false)
   const closingRef = useRef(false)
+  const savingPathsRef = useRef(new Set<string>())
+  const fileMutationRef = useRef(false)
+  const [lifecyclePending, setLifecyclePending] = useState(false)
   const pendingTabCloseIdsRef = useRef(new Set<string>())
   const externalMonitorRef = useRef<ReturnType<typeof createExternalChangeMonitor<OpenTab>> | null>(null)
   const externalWatchSyncRef = useRef(Promise.resolve())
@@ -510,6 +517,8 @@ function App(): JSX.Element {
 
   const isTabDirty = useCallback((tab: OpenTab) => (
     latestTabBody(tab) !== tab.savedBody
+    || (tab.mode === 'track' && tab.savedTrackState !== undefined
+      && JSON.stringify(tab.trackState) !== JSON.stringify(tab.savedTrackState))
   ), [latestTabBody])
 
   const rememberRecentPath = useCallback((path: string) => {
@@ -553,13 +562,20 @@ function App(): JSX.Element {
     () => tabs.find((tab) => tab.id === splitId) ?? null,
     [splitId, tabs]
   )
+  const documentCandidates = useMemo(
+    () => [...tabs].sort((left, right) =>
+      basename(left.path).localeCompare(basename(right.path), undefined, { sensitivity: 'base' }) ||
+      tabLabel(left).localeCompare(tabLabel(right), undefined, { sensitivity: 'base' })
+    ),
+    [tabs]
+  )
   const mainCandidates = useMemo(
-    () => tabs.filter((tab) => tab.id !== splitId),
-    [splitId, tabs]
+    () => documentCandidates.filter((tab) => !splitOpen || tab.id !== splitId),
+    [documentCandidates, splitId, splitOpen]
   )
   const splitCandidates = useMemo(
-    () => tabs.filter((tab) => tab.id !== activeId),
-    [activeId, tabs]
+    () => documentCandidates.filter((tab) => tab.id !== activeId),
+    [activeId, documentCandidates]
   )
   const activeTab = focusedPane === 'split' ? splitTab : mainTab
   const followMarkdownPreview = useCallback((tabId: string, line: number) => {
@@ -587,6 +603,32 @@ function App(): JSX.Element {
         : touchedPaths.size === 0
           ? 'No files changed through Bricriu this session to checkpoint.'
           : 'Checkpoint files changed through Bricriu this session.'
+
+  const confirmDiscardTabs = useCallback(async (ids: string[]): Promise<(() => boolean) | null> => {
+    const snapshots = tabsRef.current.filter((tab) => ids.includes(tab.id)).map((tab) => ({
+      tab, revision: documentRevision(tab, latestTabBody(tab))
+    }))
+    const unchanged = () => snapshots.every(({ tab, revision }) => {
+      const current = tabsRef.current.find((candidate) => candidate.id === tab.id)
+      return current && documentRevision(current, latestTabBody(current)) === revision
+    })
+    for (const { tab } of snapshots) {
+      const unresolved = !!tab.externalStatus || !!externalMonitorRef.current?.isBlocked(tab.path)
+      if (!isTabDirty(tab) && !unresolved) continue
+      const message = unresolved
+        ? `${tab.path} has an unresolved change or deletion on disk. Closing discards the editor's copy, even if it has no modified marker. Use Save As first to preserve it. Close anyway?`
+        : `Close ${tab.path} with unsaved changes?`
+      if (!await confirmAction(message, {
+        title: unresolved ? 'Unresolved disk change' : 'Unsaved changes',
+        okLabel: unresolved ? 'Discard editor copy' : 'Discard changes', cancelLabel: 'Keep editing'
+      })) return null
+      if (!unchanged()) {
+        setError('The document changed while confirmation was open. Nothing was closed; review it and try again.')
+        return null
+      }
+    }
+    return unchanged() ? unchanged : null
+  }, [confirmAction, isTabDirty, latestTabBody])
 
   const rememberPaneNavigation = useCallback((pane: EditorPane, tab: OpenTab) => {
     const pendingTarget = pendingNavigationTargetsRef.current[pane]
@@ -905,10 +947,6 @@ function App(): JSX.Element {
   const refreshTree = useCallback(async () => {
     const next = await invoke<TreeEntry[]>('list_tree')
     setTree(next)
-    setExpanded((prev) => {
-      if (prev.size > 0) return prev
-      return new Set(next.filter((entry) => entry.kind === 'dir').map((entry) => entry.path))
-    })
   }, [])
 
   const loadCalendarEvents = useCallback(async () => {
@@ -1085,10 +1123,6 @@ function App(): JSX.Element {
           setSplitId(restoredSplit.id)
         }
       }
-      setExpanded((previous) => new Set([
-        ...previous,
-        ...(restored?.expanded.filter(isPrivateVaultPath) ?? [])
-      ]))
       setPinnedPaths((previous) => new Set([
         ...previous,
         ...(restored?.pinnedPaths.filter(isPrivateVaultPath) ?? [])
@@ -1148,18 +1182,29 @@ function App(): JSX.Element {
   }, [requestPrivateVaultUnlock])
 
   const activateOpenedVault = useCallback(async (nextVault: VaultInfo, path: string) => {
+    vaultSessionRef.current += 1
     privatePreparationIdRef.current += 1
     cancelPrivateVaultUnlock()
     setPrivatePasswordBusy(false)
     let openedVault = nextVault
-    localStorage.setItem(LAST_VAULT_KEY, path)
+    try {
+      localStorage.setItem(LAST_VAULT_KEY, path)
+    } catch {
+      setError('Vault opened, but its location could not be remembered for next launch.')
+    }
     if (!nextVault.privateVault.enabled && nextVault.git.status === 'needsCheckpoint') {
       const proceed = await confirmAction(
         `${nextVault.git.message}\n\nCreate a checkpoint commit and switch to inuse?`
       )
       if (proceed) {
-        const git = await invoke<GitInfo>('checkpoint_and_switch_inuse')
-        openedVault = { ...nextVault, git }
+        try {
+          const git = await invoke<GitInfo>('checkpoint_and_switch_inuse')
+          openedVault = { ...nextVault, git }
+        } catch (err) {
+          // The backend has already switched vaults. Complete UI activation
+          // even if this optional checkpoint fails, so old tabs cannot save here.
+          setError(`Vault opened, but its checkpoint failed: ${String(err)}`)
+        }
       }
     }
     vaultRef.current = openedVault
@@ -1178,6 +1223,10 @@ function App(): JSX.Element {
     setVault(openedVault)
     const restoredTabs = restoredSession?.tabs ?? []
     const restoredActiveId = restoredSession?.activeId ?? null
+    latestBodiesRef.current = new Map(restoredTabs.map((tab) => [tab.id, tab.body]))
+    touchedPathsRef.current = new Set()
+    setTouchedPaths(new Set())
+    contentSearchVersionRef.current += 1
     tabsRef.current = restoredTabs
     activeIdRef.current = restoredActiveId
     setTabs(restoredTabs)
@@ -1185,7 +1234,8 @@ function App(): JSX.Element {
     setSplitOpen(restoredSession?.splitOpen ?? false)
     setSplitId(restoredSession?.splitId ?? null)
     setFocusedPane(restoredSession?.splitOpen ? 'split' : 'main')
-    setExpanded(new Set(restoredSession?.expanded ?? []))
+    // Each vault opens with its folder tree collapsed.
+    setExpanded(new Set())
     setPinnedPaths(new Set(restoredSession?.pinnedPaths ?? []))
     recentPathsRef.current = profile.persistRecentFiles ? restoredSession?.recentPaths ?? [] : []
     setRecentPaths(profile.persistRecentFiles ? restoredSession?.recentPaths ?? [] : [])
@@ -1206,6 +1256,10 @@ function App(): JSX.Element {
   ])
 
   const openVault = useCallback(async () => {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before switching vaults.')
+      return
+    }
     let path = vaultPath.trim()
     if (!path) {
       setError(null)
@@ -1224,17 +1278,29 @@ function App(): JSX.Element {
         return
       }
     }
+    // Autosave can start while the native folder chooser is open.
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before switching vaults.')
+      return
+    }
+    closingRef.current = true
+    setLifecyclePending(true)
     setBusy(true)
     setError(null)
     try {
+      const ids = tabsRef.current.map((tab) => tab.id)
+      const unchanged = await confirmDiscardTabs(ids)
+      if (!unchanged || !unchanged() || tabsRef.current.length !== ids.length) return
       const nextVault = await invoke<VaultInfo>('open_vault', { path })
       await activateOpenedVault(nextVault, path)
     } catch (err) {
       setError(String(err))
     } finally {
+      closingRef.current = false
+      setLifecyclePending(false)
       setBusy(false)
     }
-  }, [activateOpenedVault, vault?.root, vaultPath])
+  }, [activateOpenedVault, confirmDiscardTabs, vault?.root, vaultPath])
 
   const unlockPrivateVault = useCallback(async () => {
     if (!privatePassword) {
@@ -1462,25 +1528,28 @@ function App(): JSX.Element {
     targetPane: EditorPane = 'main',
     literalPath = false
   ): Promise<boolean> => {
+    const session = vaultSessionRef.current
+    if (closingRef.current) return false
     const { path, heading } = literalPath
       ? { path: destination, heading: null }
       : splitWikiDestination(destination)
     if (!await ensurePrivateVaultAccess(path)) return false
+    if (closingRef.current || session !== vaultSessionRef.current) return false
     setWorkspaceMode('notes')
-    const existing = tabs.find((tab) => tab.mode === 'markdown' && samePath(tab.path, path))
+    const existing = tabsRef.current.find((tab) => tab.mode === 'markdown' && samePath(tab.path, path))
     if (existing) {
       selectTabInPane(existing.id, targetPane)
       setJumpOffset(resolveNoteJumpOffset(latestTabBody(existing), heading, offset))
       rememberRecentPath(existing.path)
       return true
     }
-    const rawSource = tabs.find((tab) => tab.mode === 'canvas' && samePath(tab.path, path))
+    const rawSource = tabsRef.current.find((tab) => tab.mode === 'canvas' && samePath(tab.path, path))
     if (rawSource) {
       const id = tabId(rawSource.path, 'markdown')
       const body = latestTabBody(rawSource)
       latestBodiesRef.current.set(id, body)
-      setTabs((prev) => [
-        ...prev.filter((tab) => tab.id !== id),
+      setTabs((prev) => prev.some((tab) => tab.id === id) ? prev : [
+        ...prev,
         {
           id,
           path: rawSource.path,
@@ -1499,18 +1568,20 @@ function App(): JSX.Element {
       rememberRecentPath(rawSource.path)
       return true
     }
-    const conflicting = tabs.find((tab) => samePath(tab.path, path) && tab.mode !== 'markdown' && !isRawSourceMode(tab.mode) && isTabDirty(tab))
+    const conflicting = tabsRef.current.find((tab) => samePath(tab.path, path) && tab.mode !== 'markdown' && !isRawSourceMode(tab.mode) && isTabDirty(tab))
     if (conflicting) {
       const proceed = await confirmAction(`${path} is modified in another mode. Save or close it before opening Markdown mode?`)
       if (!proceed) return false
     }
+    if (closingRef.current || session !== vaultSessionRef.current) return false
     setBusy(true)
     setError(null)
     try {
       const note = await invoke<NoteContent>('read_note', { path })
+      if (closingRef.current || session !== vaultSessionRef.current) return false
       const id = tabId(note.path, 'markdown')
-      setTabs((prev) => [
-        ...prev.filter((tab) => tab.id !== id),
+      setTabs((prev) => prev.some((tab) => tab.id === id) ? prev : [
+        ...prev,
         {
           id,
           path: note.path,
@@ -1646,29 +1717,27 @@ function App(): JSX.Element {
     path: string,
     targetPane: EditorPane = 'main'
   ): Promise<boolean> => {
+    const session = vaultSessionRef.current
+    if (closingRef.current) return false
     if (!await ensurePrivateVaultAccess(path)) return false
+    if (closingRef.current || session !== vaultSessionRef.current) return false
     setWorkspaceMode('notes')
-    if (tabs.some((tab) => samePath(tab.path, path) && tab.outOfVault)) {
+    if (tabsRef.current.some((tab) => samePath(tab.path, path) && tab.outOfVault)) {
       setError('Track Changes is disabled for files outside the vault.')
       return false
     }
-    const existing = tabs.find((tab) => tab.mode === 'track' && samePath(tab.path, path))
+    const existing = tabsRef.current.find((tab) => tab.mode === 'track' && samePath(tab.path, path))
     if (existing) {
       selectTabInPane(existing.id, targetPane)
       rememberRecentPath(existing.path)
       return true
     }
-    const markdownTab = tabs.find((tab) => samePath(tab.path, path) && tab.mode === 'markdown')
+    const markdownTab = tabsRef.current.find((tab) => samePath(tab.path, path) && tab.mode === 'markdown')
     if (markdownTab && profile.closeMarkdownBeforeTrack) {
       const closeMarkdown = await confirmAction(`${path} is already open in Markdown mode. Close that tab before opening Track mode?`)
       if (closeMarkdown) {
-        const dirtyMarkdown = isTabDirty(markdownTab)
-        const canClose = !dirtyMarkdown || await confirmAction(`Close ${markdownTab.path} with unsaved changes?`, {
-          title: 'Unsaved changes',
-          okLabel: 'Discard changes',
-          cancelLabel: 'Keep editing'
-        })
-        if (canClose) {
+        const canClose = await confirmDiscardTabs([markdownTab.id])
+        if (canClose && canClose()) {
           setTabs((prev) => {
             const index = prev.findIndex((tab) => tab.id === markdownTab.id)
             const next = prev.filter((tab) => tab.id !== markdownTab.id)
@@ -1682,18 +1751,21 @@ function App(): JSX.Element {
         }
       }
     }
+    if (closingRef.current || session !== vaultSessionRef.current) return false
     setBusy(true)
     setError(null)
     try {
       const note = await invoke<NoteContent>('read_note', { path })
+      if (closingRef.current || session !== vaultSessionRef.current) return false
       if (note.outOfVault) {
         setError('Track Changes is disabled for files outside the vault.')
         return false
       }
       const trackState = await loadOrCreateTrackState(note.path, note.body)
+      if (closingRef.current || session !== vaultSessionRef.current) return false
       const id = tabId(note.path, 'track')
-      setTabs((prev) => [
-        ...prev.filter((tab) => tab.id !== id),
+      setTabs((prev) => prev.some((tab) => tab.id === id) ? prev : [
+        ...prev,
         {
           id,
           path: note.path,
@@ -1716,31 +1788,34 @@ function App(): JSX.Element {
     } finally {
       setBusy(false)
     }
-  }, [activeId, confirmAction, ensurePrivateVaultAccess, isTabDirty, profile.closeMarkdownBeforeTrack, rememberRecentPath, selectTabInPane, splitId, tabs])
+  }, [activeId, confirmAction, confirmDiscardTabs, ensurePrivateVaultAccess, profile.closeMarkdownBeforeTrack, rememberRecentPath, selectTabInPane, splitId, tabs])
 
   const openCanvasNote = useCallback(async (
     path: string,
     targetPane: EditorPane = 'main'
   ): Promise<boolean> => {
+    const session = vaultSessionRef.current
+    if (closingRef.current) return false
     if (!await ensurePrivateVaultAccess(path)) return false
+    if (closingRef.current || session !== vaultSessionRef.current) return false
     setWorkspaceMode('notes')
-    if (tabs.some((tab) => samePath(tab.path, path) && tab.outOfVault)) {
+    if (tabsRef.current.some((tab) => samePath(tab.path, path) && tab.outOfVault)) {
       setError('Canvas is disabled for files outside the vault.')
       return false
     }
-    const existing = tabs.find((tab) => tab.mode === 'canvas' && samePath(tab.path, path))
+    const existing = tabsRef.current.find((tab) => tab.mode === 'canvas' && samePath(tab.path, path))
     if (existing) {
       selectTabInPane(existing.id, targetPane)
       rememberRecentPath(existing.path)
       return true
     }
-    const rawSource = tabs.find((tab) => tab.mode === 'markdown' && samePath(tab.path, path))
+    const rawSource = tabsRef.current.find((tab) => tab.mode === 'markdown' && samePath(tab.path, path))
     if (rawSource) {
       const id = tabId(rawSource.path, 'canvas')
       const body = latestTabBody(rawSource)
       latestBodiesRef.current.set(id, body)
-      setTabs((prev) => [
-        ...prev.filter((tab) => tab.id !== id),
+      setTabs((prev) => prev.some((tab) => tab.id === id) ? prev : [
+        ...prev,
         {
           id,
           path: rawSource.path,
@@ -1758,17 +1833,19 @@ function App(): JSX.Element {
       rememberRecentPath(rawSource.path)
       return true
     }
+    if (closingRef.current || session !== vaultSessionRef.current) return false
     setBusy(true)
     setError(null)
     try {
       const note = await invoke<NoteContent>('read_note', { path })
+      if (closingRef.current || session !== vaultSessionRef.current) return false
       if (note.outOfVault) {
         setError('Canvas is disabled for files outside the vault.')
         return false
       }
       const id = tabId(note.path, 'canvas')
-      setTabs((prev) => [
-        ...prev.filter((tab) => tab.id !== id),
+      setTabs((prev) => prev.some((tab) => tab.id === id) ? prev : [
+        ...prev,
         {
           id,
           path: note.path,
@@ -1841,15 +1918,18 @@ function App(): JSX.Element {
   }, [contentQuery, openNote])
 
   const saveActive = useCallback(async () => {
-    if (!activeTab) return
+    if (!activeTab || closingRef.current || fileMutationRef.current || saveAsRunningRef.current || pendingTabCloseIdsRef.current.size) return
+    const saveKey = pathKey(activeTab.path)
+    if (savingPathsRef.current.has(saveKey)) return
+    savingPathsRef.current.add(saveKey)
     const requestedBody = latestTabBody(activeTab)
     setBusy(true)
     setError(null)
     try {
       const result = await saveTabBodyWithConflictCheck(activeTab, requestedBody)
       if (!result.saved) {
-        if (!activeTab.outOfVault && activeTab.mode === 'track' && activeTab.trackState) {
-          await invoke('save_track_state', { path: activeTab.path, trackState: activeTab.trackState })
+        if (result.conflictPath && !activeTab.outOfVault && activeTab.mode === 'track' && activeTab.trackState) {
+          await invoke('save_track_state', { path: result.conflictPath, trackState: activeTab.trackState })
         }
         const conflictPath = result.conflictPath
         if (conflictPath) setTouchedPaths((prev) => new Set([...prev, conflictPath]))
@@ -1897,6 +1977,7 @@ function App(): JSX.Element {
                     path: saved.path,
                     body: nextBody,
                     savedBody: saved.body,
+                    savedTrackState: activeTab.trackState,
                     updatedAt: saved.updatedAt,
                     size: saved.size,
                     externalStatus: undefined,
@@ -1915,61 +1996,51 @@ function App(): JSX.Element {
     } catch (err) {
       setError(String(err))
     } finally {
+      savingPathsRef.current.delete(saveKey)
       setBusy(false)
     }
   }, [activeTab, latestTabBody, refreshTree, rememberRecentPath])
 
   const saveTab = useCallback(async (tab: OpenTab): Promise<boolean> => {
-    if (tab.outOfVault && (tab.externalStatus || externalMonitorRef.current?.isBlocked(tab.path))) return false
-    const requestedBody = latestTabBody(tab)
-    const result = await saveTabBodyWithConflictCheck(tab, requestedBody)
-    if (!result.saved) {
+    const current = tabsRef.current.find((item) => item.id === tab.id)
+    if (!current || closingRef.current || fileMutationRef.current || saveAsRunningRef.current || pendingTabCloseIdsRef.current.size) return false
+    tab = current
+    const saveKey = pathKey(tab.path)
+    if (savingPathsRef.current.has(saveKey)) return false
+    if (tab.externalStatus || externalMonitorRef.current?.isBlocked(tab.path)) return false
+    savingPathsRef.current.add(saveKey)
+    try {
+      const requestedBody = latestTabBody(tab)
+      const result = await saveTabBodyWithConflictCheck(tab, requestedBody)
+      if (!result.saved) {
+        if (result.conflictPath && !tab.outOfVault && tab.mode === 'track' && tab.trackState) {
+          await invoke('save_track_state', { path: result.conflictPath, trackState: tab.trackState })
+        }
+        const conflictPath = result.conflictPath
+        if (conflictPath) setTouchedPaths((prev) => new Set([...prev, conflictPath]))
+        setTabs((prev) => prev.map((item) => (item.id === tab.id ? { ...item, externalStatus: 'changed' } : item)))
+        if (tab.outOfVault) void externalMonitorRef.current?.check([tab.path])
+        else await refreshTree()
+        setError(result.message)
+        return false
+      }
+      const saved = result.note
+      const savedId = tabId(saved.path, tab.mode)
       if (!tab.outOfVault && tab.mode === 'track' && tab.trackState) {
         await invoke('save_track_state', { path: tab.path, trackState: tab.trackState })
       }
-      const conflictPath = result.conflictPath
-      if (conflictPath) setTouchedPaths((prev) => new Set([...prev, conflictPath]))
-      setTabs((prev) => prev.map((item) => (item.id === tab.id ? { ...item, externalStatus: 'changed' } : item)))
-      if (tab.outOfVault) void externalMonitorRef.current?.check([tab.path])
-      else await refreshTree()
-      setError(result.message)
-      return false
-    }
-    const saved = result.note
-    const savedId = tabId(saved.path, tab.mode)
-    if (!tab.outOfVault && tab.mode === 'track' && tab.trackState) {
-      await invoke('save_track_state', { path: tab.path, trackState: tab.trackState })
-    }
-    setTabs((prev) =>
-      prev.map((item) =>
-        samePath(item.path, tab.path) && (tab.mode === 'markdown' || tab.mode === 'canvas') && (item.mode === 'markdown' || item.mode === 'canvas')
-          ? (() => {
-              const nextId = tabId(saved.path, item.mode)
-              const latestBody = latestBodiesRef.current.get(item.id) ?? item.body
-              const nextBody = latestBody === requestedBody ? saved.body : latestBody
-              latestBodiesRef.current.delete(item.id)
-              latestBodiesRef.current.set(nextId, nextBody)
-              return {
-                ...item,
-                id: nextId,
-                path: saved.path,
-                body: nextBody,
-                savedBody: saved.body,
-                updatedAt: saved.updatedAt,
-                size: saved.size,
-                externalStatus: undefined,
-                outOfVault: saved.outOfVault
-              }
-            })()
-          : item.id === tab.id
+      setTabs((prev) =>
+        prev.map((item) =>
+          samePath(item.path, tab.path) && (tab.mode === 'markdown' || tab.mode === 'canvas') && (item.mode === 'markdown' || item.mode === 'canvas')
             ? (() => {
-                const latestBody = latestBodiesRef.current.get(tab.id) ?? item.body
+                const nextId = tabId(saved.path, item.mode)
+                const latestBody = latestBodiesRef.current.get(item.id) ?? item.body
                 const nextBody = latestBody === requestedBody ? saved.body : latestBody
-                latestBodiesRef.current.delete(tab.id)
-                latestBodiesRef.current.set(savedId, nextBody)
+                latestBodiesRef.current.delete(item.id)
+                latestBodiesRef.current.set(nextId, nextBody)
                 return {
                   ...item,
-                  id: savedId,
+                  id: nextId,
                   path: saved.path,
                   body: nextBody,
                   savedBody: saved.body,
@@ -1979,15 +2050,37 @@ function App(): JSX.Element {
                   outOfVault: saved.outOfVault
                 }
               })()
-          : item
+            : item.id === tab.id
+              ? (() => {
+                  const latestBody = latestBodiesRef.current.get(tab.id) ?? item.body
+                  const nextBody = latestBody === requestedBody ? saved.body : latestBody
+                  latestBodiesRef.current.delete(tab.id)
+                  latestBodiesRef.current.set(savedId, nextBody)
+                  return {
+                    ...item,
+                    id: savedId,
+                    path: saved.path,
+                    body: nextBody,
+                    savedBody: saved.body,
+                    savedTrackState: tab.trackState,
+                    updatedAt: saved.updatedAt,
+                    size: saved.size,
+                    externalStatus: undefined,
+                    outOfVault: saved.outOfVault
+                  }
+                })()
+            : item
+        )
       )
-    )
-    setActiveId((current) => (current === tab.id ? savedId : current))
-    setSplitId((current) => (current === tab.id ? savedId : current))
-    if (!saved.outOfVault) setTouchedPaths((prev) => new Set([...prev, saved.path]))
-    rememberRecentPath(saved.path)
-    if (!saved.outOfVault) await refreshTree()
-    return true
+      setActiveId((current) => (current === tab.id ? savedId : current))
+      setSplitId((current) => (current === tab.id ? savedId : current))
+      if (!saved.outOfVault) setTouchedPaths((prev) => new Set([...prev, saved.path]))
+      rememberRecentPath(saved.path)
+      if (!saved.outOfVault) await refreshTree()
+      return true
+    } finally {
+      savingPathsRef.current.delete(saveKey)
+    }
   }, [latestTabBody, refreshTree, rememberRecentPath])
 
   const checkpointNow = useCallback(async () => {
@@ -2000,7 +2093,7 @@ function App(): JSX.Element {
     setError(null)
     try {
       for (const tab of tabs) {
-        if (!tab.outOfVault && tab.mode === 'track' && tab.trackState && hasPath(touched, tab.path)) {
+        if (!tab.outOfVault && !tab.externalStatus && !isTabDirty(tab) && tab.mode === 'track' && tab.trackState && hasPath(touched, tab.path)) {
           await invoke('save_track_state', { path: tab.path, trackState: tab.trackState })
         }
       }
@@ -2013,7 +2106,7 @@ function App(): JSX.Element {
       checkpointRunningRef.current = false
       setBusy(false)
     }
-  }, [privatePending, tabs, touchedPaths, vault])
+  }, [isTabDirty, privatePending, tabs, touchedPaths, vault])
 
   const checkpointVaultNow = useCallback(async () => {
     if (checkpointRunningRef.current || !vault?.git.isRepo) return
@@ -2031,7 +2124,7 @@ function App(): JSX.Element {
             setNotice(null)
             return
           }
-        } else if (tab.mode === 'track' && tab.trackState) {
+        } else if (!tab.externalStatus && tab.mode === 'track' && tab.trackState) {
           await invoke('save_track_state', { path: tab.path, trackState: tab.trackState })
         }
       }
@@ -2111,11 +2204,17 @@ function App(): JSX.Element {
   }, [fileQuery, vault])
 
   const createNoteAction = useCallback(async () => {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
     const path = newNotePath.trim()
     if (!path) {
       setNewNoteError('Enter a note path.')
       return
     }
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setError(null)
     setNewNoteError(null)
@@ -2151,12 +2250,13 @@ function App(): JSX.Element {
     } catch (err) {
       setNewNoteError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
   }, [clearStatusLater, newNotePath, refreshTree, rememberRecentPath, selectMainTab])
 
   const openSaveAsDialog = useCallback(async () => {
-    if (!vault || !activeTab || busy || saveAsRunningRef.current) return
+    if (!vault || !activeTab || busy || closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
     const sourceId = activeTab.id
     saveAsRunningRef.current = true
     setBusy(true)
@@ -2188,6 +2288,7 @@ function App(): JSX.Element {
         openPaths: tabsRef.current.filter((tab) => !affectedIds.has(tab.id)).map((tab) => tab.path)
       })
       const textOnly = note.outOfVault || !isMarkdownPath(note.path)
+      const keepTrackSource = textOnly && sourceTab.mode === 'track'
       const idChanges = new Map(affectedTabs.map((tab) => [
         tab.id, tabId(note.path, textOnly ? 'markdown' : tab.mode)
       ]))
@@ -2206,13 +2307,13 @@ function App(): JSX.Element {
 
       // Capture any edits made while the write was in flight before remapping IDs.
       const nextBodies = new Map(affectedTabs.map((tab) => [tab.id, latestTabBody(tab)]))
-      for (const tab of affectedTabs) latestBodiesRef.current.delete(tab.id)
+      if (!keepTrackSource) for (const tab of affectedTabs) latestBodiesRef.current.delete(tab.id)
       for (const tab of affectedTabs) {
         latestBodiesRef.current.set(idChanges.get(tab.id)!, nextBodies.get(tab.id)!)
       }
       setTabs((prev) => {
         const seen = new Set<string>()
-        return prev.map((tab) => {
+        const savedTabs = prev.map((tab) => {
           if (!affectedIds.has(tab.id)) return tab
           return {
             ...tab,
@@ -2224,7 +2325,10 @@ function App(): JSX.Element {
             bodyVersion: tab.bodyVersion + 1,
             updatedAt: note.updatedAt,
             size: note.size,
-            trackState: textOnly ? undefined : tab.id === sourceTab.id ? nextTrackState : tab.trackState,
+            trackState: textOnly ? undefined : tab.id === sourceTab.id && tab.trackState
+              ? { ...tab.trackState, path: note.path } : tab.trackState,
+            savedTrackState: textOnly ? undefined : tab.id === sourceTab.id
+              ? trackStateError ? null : nextTrackState : tab.savedTrackState,
             externalStatus: undefined,
             outOfVault: note.outOfVault
           }
@@ -2233,6 +2337,10 @@ function App(): JSX.Element {
           seen.add(tab.id)
           return true
         })
+        // A text export cannot carry Track comments/snapshots. Keep their source
+        // tab open, including metadata edits made while the export was saving.
+        const trackSource = keepTrackSource ? prev.find((tab) => tab.id === sourceTab.id) : undefined
+        return trackSource ? [...savedTabs, trackSource] : savedTabs
       })
       const nextMainId = activeId ? idChanges.get(activeId) ?? activeId : null
       const nextSplitId = splitId ? idChanges.get(splitId) ?? splitId : null
@@ -2260,6 +2368,10 @@ function App(): JSX.Element {
   }, [activeId, activeTab, busy, clearStatusLater, closeSplitPane, latestTabBody, refreshTree, rememberRecentPath, splitId, vault])
 
   const createFolderAction = useCallback(async () => {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
     if (!vault) return
     const requestedPath = window.prompt('New folder path (relative to the vault)')
     if (requestedPath == null) return
@@ -2267,6 +2379,8 @@ function App(): JSX.Element {
       setError('Enter a folder path.')
       return
     }
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -2279,11 +2393,16 @@ function App(): JSX.Element {
     } catch (err) {
       setError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
   }, [clearStatusLater, refreshTree, vault])
 
   const createFolderForNewNote = useCallback(async () => {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
     const initialPath = parentFolder(newNotePath)
     const requestedPath = window.prompt('New folder path (relative to the vault)', initialPath)
     if (requestedPath == null) return
@@ -2291,6 +2410,8 @@ function App(): JSX.Element {
       setNewNoteError('Enter a folder path.')
       return
     }
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setNewNoteError(null)
     try {
@@ -2305,11 +2426,16 @@ function App(): JSX.Element {
     } catch (err) {
       setNewNoteError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
   }, [clearStatusLater, newNotePath, refreshTree])
 
   const renameNoteAction = useCallback(async (oldPath: string) => {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
     const nextPath = window.prompt('Rename note path', oldPath)
     if (!nextPath || nextPath === oldPath) return
     const dirtyTabsForPath = tabs.filter((tab) => samePath(tab.path, oldPath) && isTabDirty(tab))
@@ -2317,9 +2443,12 @@ function App(): JSX.Element {
       const proceed = await confirmAction(`${oldPath} has unsaved changes. Save them before renaming?`)
       if (!proceed) return
     }
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setError(null)
     try {
+      const savedBodiesById = new Map<string, string>()
       for (const tab of dirtyTabsForPath) {
         const result = await saveTabBodyWithConflictCheck(tab, latestTabBody(tab))
         if (!result.saved) {
@@ -2329,23 +2458,36 @@ function App(): JSX.Element {
           await refreshTree()
           return
         }
+        savedBodiesById.set(tab.id, result.note.body)
       }
       const note = await invoke<NoteContent>('rename_note', { oldPath, newPath: nextPath })
+      const renamedBodies = new Map(tabsRef.current.filter((tab) => samePath(tab.path, oldPath))
+        .map((tab) => [tab.id, latestTabBody(tab)]))
+      for (const tab of tabsRef.current.filter((tab) => samePath(tab.path, oldPath))) {
+        latestBodiesRef.current.delete(tab.id)
+        latestBodiesRef.current.set(tabId(note.path, tab.mode), renamedBodies.get(tab.id)!)
+      }
       setTabs((prev) =>
         prev.map((tab) =>
           samePath(tab.path, oldPath)
-            ? {
+            ? (() => {
+                const nextId = tabId(note.path, tab.mode)
+                const body = renamedBodies.get(tab.id) ?? tab.body
+                const savedBody = savedBodiesById.get(tab.id) ?? tab.savedBody
+                return {
                 ...tab,
-                id: tabId(note.path, tab.mode),
+                id: nextId,
                 path: note.path,
-                body: note.body,
-                savedBody: note.body,
+                body,
+                savedBody,
+                externalStatus: note.body === savedBody ? undefined : 'changed' as const,
                 bodyVersion: tab.bodyVersion + 1,
                 updatedAt: note.updatedAt,
                 size: note.size,
                 trackState: tab.trackState ? { ...tab.trackState, path: note.path } : undefined,
                 outOfVault: note.outOfVault
               }
+              })()
             : tab
         )
       )
@@ -2363,46 +2505,65 @@ function App(): JSX.Element {
     } catch (err) {
       setError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
   }, [confirmAction, forgetRecentPath, isTabDirty, latestTabBody, refreshTree, rememberRecentPath, tabs])
 
+  const removeDeletedPaths = useCallback((isDeleted: (path: string) => boolean) => {
+    // Update every listing together, even if refreshing the vault later fails.
+    // Ignore searches started before deletion so they cannot restore stale rows.
+    contentSearchVersionRef.current += 1
+    setTree((prev) => removeTreePaths(prev, isDeleted))
+    setPinnedPaths((prev) => new Set([...prev].filter((path) => !isDeleted(path))))
+    setRecentPaths((prev) => prev.filter((path) => !isDeleted(path)))
+    setContentMatches((prev) => prev.filter((match) => !isDeleted(match.path)))
+    setSearchHighlight((prev) => prev && isDeleted(prev.path) ? null : prev)
+    setTabs((prev) => {
+      const removedIds = new Set(prev.filter((tab) => isDeleted(tab.path)).map((tab) => tab.id))
+      const next = prev.filter((tab) => !removedIds.has(tab.id))
+      const index = prev.findIndex((tab) => removedIds.has(tab.id))
+      const candidates = next.filter((tab) => tab.id !== splitIdRef.current)
+      const replacement = candidates[Math.min(index, candidates.length - 1)] ?? null
+      setActiveId((current) => current && removedIds.has(current) ? replacement?.id ?? null : current)
+      setSplitId((current) => current && removedIds.has(current) ? null : current)
+      return next
+    })
+  }, [])
+
   const deleteNoteAction = useCallback(async (path: string) => {
-    const tab = tabs.find((tab) => samePath(tab.path, path))
-    if (tab && isTabDirty(tab)) {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
+    const affectedDirty = tabsRef.current.some((tab) => samePath(tab.path, path) && isTabDirty(tab))
+    if (affectedDirty) {
       const proceedDirty = await confirmAction(`${path} has unsaved changes. Delete it anyway?`)
       if (!proceedDirty) return
     }
     const proceed = await confirmAction(`Delete ${path}?`)
     if (!proceed) return
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setError(null)
     try {
       await invoke('delete_note', { path })
-      forgetRecentPath(path)
-      setTabs((prev) => {
-        const index = prev.findIndex((tab) => samePath(tab.path, path))
-        const next = prev.filter((tab) => !samePath(tab.path, path))
-        if (mainTab != null && samePath(mainTab.path, path)) {
-          const replacement = next[Math.min(index, next.length - 1)] ?? null
-          setActiveId(replacement?.id ?? null)
-        }
-        setSplitId((current) => {
-          if (!current) return current
-          const splitTab = prev.find((item) => item.id === current)
-          return splitTab && samePath(splitTab.path, path) ? null : current
-        })
-        return next
-      })
+      removeDeletedPaths((candidate) => samePath(candidate, path))
       await refreshTree()
     } catch (err) {
       setError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
-  }, [confirmAction, forgetRecentPath, isTabDirty, mainTab, refreshTree, tabs])
+  }, [confirmAction, isTabDirty, refreshTree, removeDeletedPaths])
 
   const renameFolderAction = useCallback(async (oldPath: string) => {
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
     const nextPath = window.prompt('Rename folder path', oldPath)
     if (!nextPath || nextPath === oldPath) return
     const dirtyTabsInFolder = tabs.filter((tab) => isPathInsideFolder(tab.path, oldPath) && isTabDirty(tab))
@@ -2410,6 +2571,8 @@ function App(): JSX.Element {
       const proceed = await confirmAction(`Folder ${oldPath} contains open notes with unsaved changes. Save them before renaming?`)
       if (!proceed) return
     }
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -2428,17 +2591,25 @@ function App(): JSX.Element {
       }
       await invoke('rename_folder', { oldPath, newPath: nextPath })
       const normalizedNextPath = nextPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+      const renamedBodies = new Map(tabsRef.current.filter((tab) => isPathInsideFolder(tab.path, oldPath))
+        .map((tab) => [tab.id, latestTabBody(tab)]))
+      for (const tab of tabsRef.current.filter((tab) => isPathInsideFolder(tab.path, oldPath))) {
+        const nextTabPath = `${normalizedNextPath}/${tab.path.slice(oldPath.length + 1)}`
+        latestBodiesRef.current.delete(tab.id)
+        latestBodiesRef.current.set(tabId(nextTabPath, tab.mode), renamedBodies.get(tab.id)!)
+      }
       setTabs((prev) =>
         prev.map((tab) =>
           isPathInsideFolder(tab.path, oldPath)
             ? (() => {
                 const nextTabPath = `${normalizedNextPath}/${tab.path.slice(oldPath.length + 1)}`
                 const savedBody = savedBodiesById.get(tab.id)
+                const body = renamedBodies.get(tab.id) ?? tab.body
                 return {
                 ...tab,
                 path: nextTabPath,
                 id: tabId(nextTabPath, tab.mode),
-                body: savedBody ?? tab.body,
+                body,
                 savedBody: savedBody ?? tab.savedBody,
                 trackState: tab.trackState
                   ? { ...tab.trackState, path: nextTabPath }
@@ -2467,50 +2638,53 @@ function App(): JSX.Element {
     } catch (err) {
       setError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
   }, [confirmAction, isTabDirty, latestTabBody, mainTab, refreshTree, tabs])
 
   const deleteFolderAction = useCallback(async (path: string) => {
-    const affectedDirty = tabs.some((tab) => isPathInsideFolder(tab.path, path) && isTabDirty(tab))
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('Wait for the current save or close operation before changing files.')
+      return
+    }
+    const affectedDirty = tabsRef.current.some((tab) => isPathInsideFolder(tab.path, path) && isTabDirty(tab))
     if (affectedDirty) {
       const proceedDirty = await confirmAction(`Folder ${path} contains open notes with unsaved changes. Delete anyway?`)
       if (!proceedDirty) return
     }
     const proceed = await confirmAction(`Delete folder ${path} and everything inside it?`)
     if (!proceed) return
+    if (closingRef.current || fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) return
+    fileMutationRef.current = true
     setBusy(true)
     setError(null)
     try {
       await invoke('delete_folder', { path })
-      setRecentPaths((prev) => prev.filter((recentPath) => !isPathInsideFolder(recentPath, path)))
-      setTabs((prev) => prev.filter((tab) => !isPathInsideFolder(tab.path, path)))
-      if (mainTab != null && isPathInsideFolder(mainTab.path, path)) setActiveId(null)
-      setSplitId((current) => {
-        const splitTab = tabs.find((tab) => tab.id === current)
-        return splitTab && isPathInsideFolder(splitTab.path, path) ? null : current
-      })
+      removeDeletedPaths((candidate) => samePath(candidate, path) || isPathInsideFolder(candidate, path))
       await refreshTree()
     } catch (err) {
       setError(String(err))
     } finally {
+      fileMutationRef.current = false
       setBusy(false)
     }
-  }, [confirmAction, isTabDirty, mainTab, refreshTree, tabs])
+  }, [confirmAction, isTabDirty, refreshTree, removeDeletedPaths])
 
   const closeTab = useCallback(async (id: string) => {
     if (closingRef.current || pendingTabCloseIdsRef.current.has(id)) return
     const closing = tabsRef.current.find((tab) => tab.id === id)
     if (!closing) return
+    if (fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+      setError('A save is still in progress. Wait for it to finish before closing the document.')
+      return
+    }
     pendingTabCloseIdsRef.current.add(id)
+    setBusy(true)
     try {
-      if (isTabDirty(closing)) {
-        const proceed = await confirmAction(`Close ${closing.path} with unsaved changes?`, {
-          title: 'Unsaved changes',
-          okLabel: 'Discard changes',
-          cancelLabel: 'Keep editing'
-        })
-        if (!proceed) return
+      if (isTabDirty(closing) || closing.externalStatus || externalMonitorRef.current?.isBlocked(closing.path)) {
+        const unchanged = await confirmDiscardTabs([id])
+        if (!unchanged || !unchanged()) return
       }
       setTabs((prev) => {
         const index = prev.findIndex((tab) => tab.id === id)
@@ -2532,8 +2706,9 @@ function App(): JSX.Element {
       })
     } finally {
       pendingTabCloseIdsRef.current.delete(id)
+      setBusy(false)
     }
-  }, [confirmAction, isTabDirty])
+  }, [confirmDiscardTabs, isTabDirty])
 
   const updateTabBody = useCallback((id: string, body: string) => {
     const sourceTab = tabsRef.current.find((tab) => tab.id === id)
@@ -2564,6 +2739,7 @@ function App(): JSX.Element {
         tab.id === id
           ? {
               ...tab,
+              savedTrackState: tab.savedTrackState === undefined ? tab.trackState : tab.savedTrackState,
               trackState
             }
           : tab
@@ -2581,9 +2757,9 @@ function App(): JSX.Element {
   }, [])
 
   useEffect(() => {
-    if (busy) return
+    if (busy || lifecyclePending) return
     const dirtyTabs = uniqueSaveTargets(tabs.filter((tab) => (
-      isTabDirty(tab) && !(tab.outOfVault && (tab.externalStatus || externalMonitorRef.current?.isBlocked(tab.path)))
+      isTabDirty(tab) && !tab.externalStatus && !externalMonitorRef.current?.isBlocked(tab.path)
     )))
     if (dirtyTabs.length === 0) return
     const timer = window.setTimeout(() => {
@@ -2592,7 +2768,7 @@ function App(): JSX.Element {
       }
     }, profile.autosaveDelayMs)
     return () => window.clearTimeout(timer)
-  }, [busy, isTabDirty, profile.autosaveDelayMs, saveTab, tabs])
+  }, [busy, isTabDirty, lifecyclePending, profile.autosaveDelayMs, saveTab, tabs])
 
   useEffect(() => {
     if (privatePending || !vault?.git.isRepo || vault.git.currentBranch !== 'inuse') return
@@ -2634,27 +2810,31 @@ function App(): JSX.Element {
     const unlistenPromise = appWindow.onCloseRequested(async (event) => {
       event.preventDefault()
       if (closingRef.current || pendingTabCloseIdsRef.current.size > 0) return
+      if (fileMutationRef.current || savingPathsRef.current.size || saveAsRunningRef.current) {
+        setError('A save is still in progress. Wait for it to finish before closing Bricriu.')
+        return
+      }
       closingRef.current = true
+      setLifecyclePending(true)
       try {
-        const dirtyTabs = uniqueSaveTargets(tabsRef.current.filter(isTabDirty))
-        for (const tab of dirtyTabs) {
-          const proceed = await confirmAction(`Close ${tab.path} with unsaved changes?`, {
-            title: 'Unsaved changes',
-            okLabel: 'Discard changes',
-            cancelLabel: 'Keep editing'
-          })
-          if (!proceed) return
-        }
+        const ids = tabsRef.current.map((tab) => tab.id)
+        const unchanged = await confirmDiscardTabs(ids)
+        if (!unchanged) return
 
         setBusy(true)
         setError(null)
         await saveWindowPlacement(appWindow)
         await finalizeBeforeClose()
+        if (!unchanged() || tabsRef.current.length !== ids.length) {
+          setError('Documents changed during shutdown. Bricriu was kept open to preserve them.')
+          return
+        }
         await appWindow.destroy()
       } catch (err) {
         setError(`Close checkpoint failed: ${String(err)}`)
       } finally {
         closingRef.current = false
+        setLifecyclePending(false)
         setBusy(false)
       }
     })
@@ -2662,7 +2842,7 @@ function App(): JSX.Element {
     return () => {
       void unlistenPromise.then((unlisten) => unlisten())
     }
-  }, [confirmAction, finalizeBeforeClose, isTabDirty])
+  }, [confirmDiscardTabs, finalizeBeforeClose])
 
   useEffect(() => {
     const onTabKeyDown = (event: KeyboardEvent) => {
@@ -2763,7 +2943,10 @@ function App(): JSX.Element {
   }, [fileQuery])
 
   const filteredTree = useMemo(
-    () => filterTree(tree, fileQuery, searchRevealedFolders, pinnedPaths),
+    () => {
+      const filtered = filterTree(tree, fileQuery, searchRevealedFolders, pinnedPaths)
+      return fileQuery.trim() ? sortSearchTree(filtered) : filtered
+    },
     [fileQuery, pinnedPaths, searchRevealedFolders, tree]
   )
 
@@ -2783,8 +2966,8 @@ function App(): JSX.Element {
   }, [newNotePath, tree])
 
   useEffect(() => {
-    if (!fileQuery.trim()) return
-    setExpanded((prev) => new Set([...prev, ...collectDirPaths(filteredTree)]))
+    // Search expansion is temporary; clearing the query restores the browsing tree.
+    setSearchExpanded(new Set(fileQuery.trim() ? collectDirPaths(filteredTree) : []))
   }, [fileQuery, filteredTree])
 
   const pinnedEntries = useMemo(
@@ -2804,16 +2987,6 @@ function App(): JSX.Element {
   const filteredFilePaths = useMemo(() => collectFilePaths(filteredTree), [filteredTree])
   const showingContentSearch = activeSearchView === 'content' && contentQuery.trim().length > 0
   const showingFilenameResults = !showingContentSearch && fileQuery.trim().length > 0 && filteredFilePaths.length > 0
-  const otherOpenTabs = useMemo(() => {
-    const shownPaths = new Set([...pinnedPaths].map(pathKey))
-    if (focusedMarkdownEntry) shownPaths.add(pathKey(focusedMarkdownEntry.path))
-    if (showingContentSearch) {
-      for (const match of contentMatches) shownPaths.add(pathKey(match.path))
-    } else if (showingFilenameResults) {
-      for (const path of filteredFilePaths) shownPaths.add(pathKey(path))
-    }
-    return tabs.filter((tab) => tab.outOfVault || !shownPaths.has(pathKey(tab.path)))
-  }, [contentMatches, filteredFilePaths, focusedMarkdownEntry, pinnedPaths, showingContentSearch, showingFilenameResults, tabs])
 
   useEffect(() => {
     if (!vault || !contentQuery.trim()) {
@@ -2823,6 +2996,7 @@ function App(): JSX.Element {
       return
     }
     let cancelled = false
+    const searchVersion = contentSearchVersionRef.current
     setSearching(true)
     const timer = window.setTimeout(async () => {
       try {
@@ -2831,14 +3005,14 @@ function App(): JSX.Element {
           paths: contentUsesFileFilter ? filteredFilePaths : null,
           limit: 80
         })
-        if (!cancelled) {
+        if (!cancelled && searchVersion === contentSearchVersionRef.current) {
           setContentMatches(matches)
           setError(null)
         }
       } catch (err) {
-        if (!cancelled) setError(String(err))
+        if (!cancelled && searchVersion === contentSearchVersionRef.current) setError(String(err))
       } finally {
-        if (!cancelled) setSearching(false)
+        if (!cancelled && searchVersion === contentSearchVersionRef.current) setSearching(false)
       }
     }, 180)
     return () => {
@@ -3076,7 +3250,7 @@ function App(): JSX.Element {
 
   const openTabsList = (
     <OpenTabsList
-      tabs={otherOpenTabs}
+      tabs={tabs}
       activeId={activeTab?.id ?? null}
       isDirty={isTabDirty}
       onSelect={selectFocusedTab}
@@ -3243,11 +3417,11 @@ function App(): JSX.Element {
             <FileTree
               entries={filteredTree}
               activePath={activePath}
-              featuredPath={focusedMarkdownEntry?.path ?? null}
-              expanded={expanded}
+              expanded={fileQuery.trim() ? searchExpanded : expanded}
               pinnedPaths={pinnedPaths}
               onToggle={(path) => {
-                setExpanded((prev) => {
+                const setTreeExpanded = fileQuery.trim() ? setSearchExpanded : setExpanded
+                setTreeExpanded((prev) => {
                   const next = new Set(prev)
                   if (next.has(path)) next.delete(path)
                   else next.add(path)
@@ -3465,7 +3639,7 @@ function App(): JSX.Element {
                 type="button"
                 className="secondary-button"
                 onClick={moveMainTabToSplit}
-                disabled={!mainTab}
+                disabled={lifecyclePending || !mainTab}
               >
                 Move right
               </button>
@@ -3533,44 +3707,46 @@ function App(): JSX.Element {
             onMouseDown={() => setFocusedPane('main')}
             onFocusCapture={() => setFocusedPane('main')}
           >
-            {splitOpen && (
-              <div className="pane-toolbar">
-                <div className="pane-document-picker">
-                  <span className="pane-file-path" title={mainTab?.path}>
-                    {mainTab ? panePathLabel(mainTab.path) : 'Left pane'}
-                  </span>
-                  <select
-                    className="split-file-select"
-                    value={mainTab?.id ?? ''}
-                    onChange={(event) => selectMainTab(event.target.value || null)}
-                    disabled={mainCandidates.length === 0}
-                    aria-label="Left pane document"
-                    title="Left pane document"
-                  >
-                    <option value="">Choose file</option>
-                    {mainCandidates.map((tab) => (
-                      <option key={tab.id} value={tab.id}>
-                        {tabLabel(tab)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <button
-                  type="button"
-                  aria-label="Close document in left pane"
-                  title="Close document (Ctrl+W / Cmd+W)"
-                  onClick={() => mainTab && void closeTab(mainTab.id)}
-                  disabled={!mainTab}
-                >Close document</button>
-                <button type="button" onClick={closeMainPane} disabled={!splitTab} aria-label="Close left pane">Close pane</button>
+            <div className="pane-toolbar">
+              <div className="pane-document-picker">
+                <span className="pane-file-path" title={mainTab?.path}>
+                  {mainTab ? panePathLabel(mainTab.path) : splitOpen ? 'Left pane' : 'No document selected'}
+                </span>
+                <select
+                  className="split-file-select"
+                  value={mainTab?.id ?? ''}
+                  onChange={(event) => selectMainTab(event.target.value || null)}
+                  disabled={mainCandidates.length === 0}
+                  aria-label={splitOpen ? 'Left pane document' : 'Document'}
+                  title={splitOpen ? 'Left pane document' : 'Document'}
+                >
+                  <option value="">Choose file</option>
+                  {mainCandidates.map((tab) => (
+                    <option key={tab.id} value={tab.id}>
+                      {tabLabel(tab)}
+                    </option>
+                  ))}
+                </select>
               </div>
-            )}
+              <button
+                type="button"
+                aria-label={splitOpen ? 'Close document in left pane' : 'Close document'}
+                title="Close document (Ctrl+W / Cmd+W)"
+                onClick={() => mainTab && void closeTab(mainTab.id)}
+                disabled={lifecyclePending || !mainTab}
+              >Close document</button>
+              {splitOpen && (
+                <button type="button" onClick={closeMainPane} disabled={lifecyclePending || !splitTab} aria-label="Close left pane">Close pane</button>
+              )}
+            </div>
             {mainTab?.mode === 'track' && mainTab.trackState ? (
               <React.Suspense fallback={<EditorLoading label="Loading Track editor..." />}>
                 <TrackChangesEditor
+                  key={vault?.root}
                   tabId={mainTab.id}
                   path={mainTab.path}
                   state={mainTab.trackState}
+                  disabled={lifecyclePending}
                   onMarkdownChange={updateTabBody}
                   onTrackStateChange={updateTrackState}
                 />
@@ -3578,10 +3754,11 @@ function App(): JSX.Element {
               ) : mainTab?.mode === 'canvas' ? (
                 <React.Suspense fallback={<EditorLoading label="Loading Canvas..." />}>
                   <CanvasEditor
+                    key={vault?.root}
                     tabId={mainTab.id}
                     sourcePath={mainTab.path}
                     body={mainTab.body}
-                    disabled={!mainTab}
+                    disabled={lifecyclePending || !mainTab}
                     documentDisplayMode={canvasDocumentDisplayMode}
                     notePaths={allFilePaths}
                     onChange={updateTabBody}
@@ -3590,11 +3767,12 @@ function App(): JSX.Element {
                 </React.Suspense>
               ) : (
                 <MarkdownEditor
+                  key={vault?.root}
                   activePath={mainTab?.path ?? null}
                   changeId={mainTab?.id ?? null}
                   filePath={mainTab?.path ?? null}
                   body={mainTab?.body ?? ''}
-                  disabled={!mainTab}
+                  disabled={lifecyclePending || !mainTab}
                   notePaths={allFilePaths}
                   canvasMarkdownDisplayMode={canvasMarkdownDisplayMode}
                   searchHighlight={searchHighlight && mainTab?.path != null && samePath(searchHighlight.path, mainTab.path) ? searchHighlight : null}
@@ -3686,16 +3864,18 @@ function App(): JSX.Element {
                   aria-label="Close document in right pane"
                   title="Close document (Ctrl+W / Cmd+W)"
                   onClick={() => splitTab && void closeTab(splitTab.id)}
-                  disabled={!splitTab}
+                  disabled={lifecyclePending || !splitTab}
                 >Close document</button>
                 <button type="button" onClick={closeSplitPane} aria-label="Close right pane">Close pane</button>
               </div>
               {splitTab?.mode === 'track' && splitTab.trackState ? (
                 <React.Suspense fallback={<EditorLoading label="Loading Track editor..." />}>
                   <TrackChangesEditor
+                    key={vault?.root}
                     tabId={splitTab.id}
                     path={splitTab.path}
                     state={splitTab.trackState}
+                    disabled={lifecyclePending}
                     onMarkdownChange={updateTabBody}
                     onTrackStateChange={updateTrackState}
                   />
@@ -3703,10 +3883,11 @@ function App(): JSX.Element {
                 ) : splitTab?.mode === 'canvas' ? (
                   <React.Suspense fallback={<EditorLoading label="Loading Canvas..." />}>
                     <CanvasEditor
+                      key={vault?.root}
                       tabId={splitTab.id}
                       sourcePath={splitTab.path}
                       body={splitTab.body}
-                      disabled={!splitTab}
+                      disabled={lifecyclePending || !splitTab}
                       documentDisplayMode={canvasDocumentDisplayMode}
                       notePaths={allFilePaths}
                       onChange={updateTabBody}
@@ -3715,11 +3896,12 @@ function App(): JSX.Element {
                   </React.Suspense>
                 ) : (
                   <MarkdownEditor
+                    key={vault?.root}
                     activePath={splitTab?.path ?? null}
                     changeId={splitTab?.id ?? null}
                     filePath={splitTab?.path ?? null}
                     body={splitTab?.body ?? ''}
-                    disabled={!splitTab}
+                    disabled={lifecyclePending || !splitTab}
                     notePaths={allFilePaths}
                     canvasMarkdownDisplayMode={canvasMarkdownDisplayMode}
                     searchHighlight={searchHighlight && splitTab?.path != null && samePath(searchHighlight.path, splitTab.path) ? searchHighlight : null}
@@ -6773,7 +6955,7 @@ function OpenTabsList({
   if (tabs.length === 0) return null
   return (
     <section className="open-tabs-panel" aria-labelledby="open-tabs-label">
-      <h2 id="open-tabs-label" title="Open tabs whose files are not already listed above">
+      <h2 id="open-tabs-label" title="All open tabs">
         Open tabs <span>{tabs.length}</span>
       </h2>
       <div className="open-tabs-list">
@@ -6801,7 +6983,6 @@ function OpenTabsList({
 function FileTree({
   entries,
   activePath,
-  featuredPath,
   expanded,
   pinnedPaths,
   onToggle,
@@ -6817,7 +6998,6 @@ function FileTree({
 }: {
   entries: TreeEntry[]
   activePath: string | null
-  featuredPath: string | null
   expanded: Set<string>
   pinnedPaths: Set<string>
   onToggle: (path: string) => void
@@ -6835,17 +7015,9 @@ function FileTree({
     return <div className="empty-list">No note files</div>
   }
 
-  const visibleEntries = orderTreeEntries(entries, pinnedPaths).filter(
-    (entry) => entry.kind === 'dir' || (
-      !hasPath(pinnedPaths, entry.path)
-      && (featuredPath == null || !samePath(featuredPath, entry.path))
-    )
-  )
-  if (visibleEntries.length === 0) return <></>
-
   return (
     <div className="tree-list">
-      {visibleEntries.map((entry) => {
+      {entries.map((entry) => {
         const isDir = entry.kind === 'dir'
         const isExpanded = expanded.has(entry.path)
         const active = activePath != null && samePath(activePath, entry.path)
@@ -6947,7 +7119,6 @@ function FileTree({
                 <FileTree
                   entries={entry.children}
                   activePath={activePath}
-                  featuredPath={featuredPath}
                   expanded={expanded}
                   pinnedPaths={pinnedPaths}
                   onToggle={onToggle}
@@ -7178,6 +7349,16 @@ function SearchResults({
   )
 }
 
+function removeTreePaths(entries: TreeEntry[], isDeleted: (path: string) => boolean): TreeEntry[] {
+  return entries.filter((entry) => !isDeleted(entry.path)).map((entry) => entry.kind === 'dir'
+    ? {
+        ...entry,
+        children: removeTreePaths(entry.children, isDeleted),
+        ...(entry.hiddenChildren ? { hiddenChildren: removeTreePaths(entry.hiddenChildren, isDeleted) } : {})
+      }
+    : entry)
+}
+
 function filterTree(
   entries: TreeEntry[],
   query: string,
@@ -7205,13 +7386,17 @@ function filterTree(
   })
 }
 
-function orderTreeEntries(entries: TreeEntry[], pinnedPaths: Set<string>): TreeEntry[] {
-  return [...entries].sort((left, right) => {
-    const leftPinned = left.kind === 'file' && hasPath(pinnedPaths, left.path)
-    const rightPinned = right.kind === 'file' && hasPath(pinnedPaths, right.path)
-    if (leftPinned !== rightPinned) return leftPinned ? -1 : 1
-    return 0
-  })
+function sortSearchTree(entries: TreeEntry[]): TreeEntry[] {
+  return entries
+    .map((entry) => {
+      if (entry.kind === 'file') return entry
+      const children = sortSearchTree(entry.children)
+      // Rank each folder by its newest matching descendant.
+      return { ...entry, children, updatedAt: children[0]?.updatedAt ?? 0 }
+    })
+    .sort((left, right) =>
+      (right.updatedAt ?? 0) - (left.updatedAt ?? 0) || left.path.localeCompare(right.path)
+    )
 }
 
 function countFiles(entries: TreeEntry[]): number {
@@ -7453,6 +7638,10 @@ function formatCount(count: number): string {
   return new Intl.NumberFormat().format(count)
 }
 
+function documentRevision(tab: OpenTab, body: string): string {
+  return JSON.stringify([tab.id, tab.path, body, tab.savedBody, tab.externalStatus, tab.trackState])
+}
+
 function uniqueSaveTargets(tabs: OpenTab[]): OpenTab[] {
   const seenRawPaths = new Set<string>()
   return tabs.filter((tab) => {
@@ -7668,7 +7857,12 @@ function isAppChromeTarget(target: EventTarget | null): boolean {
 
 async function loadOrCreateTrackState(path: string, body: string): Promise<TrackState> {
   const saved = await invoke<TrackState | null>('read_track_state', { path })
-  if (saved) return saved
+  if (saved) {
+    if (tiptapToMarkdown(saved.currentDoc).trimEnd() !== body.trimEnd()) {
+      throw new Error(`Track metadata for ${path} differs from the note on disk. Open it in Markdown and reconcile the two versions before using Track mode. Both versions have been kept.`)
+    }
+    return saved
+  }
   const { createInitialTrackState } = await import('./track/TrackChangesEditor')
   return createInitialTrackState(path, markdownToTiptap(body))
 }

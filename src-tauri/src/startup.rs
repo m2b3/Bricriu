@@ -316,7 +316,11 @@ mod tests {
                 file
             );
             assert_eq!(super::super::normalize_note_path(name).unwrap(), name);
-            let (saved_name, _) = super::super::resolve_new_vault_note_path(&root.0, name).unwrap();
+            let candidate = super::super::with_default_note_extension(
+                super::super::document_path_candidate(&root.0, name).unwrap(),
+            );
+            let resolved = super::super::resolve_document_candidate_for_write(&root.0, candidate).unwrap();
+            let saved_name = super::super::document_display_path(&root.0, &resolved.abs, resolved.out_of_vault).unwrap();
             assert_eq!(saved_name, name);
             for current_vault in [None, Some(root.0.as_path())] {
                 let opened = resolve_open_note(

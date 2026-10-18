@@ -34,6 +34,11 @@ function harness() {
     clearTimeout(key) { state.timers.delete(key) }
   }
   const context = createContext({
+    fileMutationRef: { current: false },
+    savingPathsRef: { current: new Set() }, saveAsRunningRef: { current: false },
+    closingRef: { current: false }, pendingTabCloseIdsRef: { current: new Set() },
+    lifecyclePending: false,
+    setLifecyclePending() {},
     busy: false, vault: { root: 'C:/vault' }, tabs: state.tabs, activeTab: tab, profile: { autosaveDelayMs: 5000 },
     tabsRef: { current: state.tabs }, latestBodiesRef: { current: new Map([[tab.id, tab.body]]) },
     externalMonitorRef: { current: null }, externalWatchSyncRef: { current: Promise.resolve() },

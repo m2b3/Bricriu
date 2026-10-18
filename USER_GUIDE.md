@@ -101,7 +101,7 @@ Treat delete as permanent unless you have independently confirmed recovery throu
 - `Ctrl+W` / `Cmd+W` closes the document in the focused pane and keeps the pane open. Each split pane also has a **Close document** button. Unsaved edits require confirmation before discarding.
 - **Close pane** and **Close split** remove a pane without closing its document tab. Closing a document leaves the other pane unchanged; an empty pane stays available for another document.
 - Switch the focused pane's document with `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown`, `Ctrl+[`, or `Ctrl+]` (use `Cmd` where the platform maps it). `Ctrl+Tab` moves right and `Ctrl+Shift+Tab` moves left, wrapping at either end.
-- The sidebar lists open tabs after pinned notes and filename/content search results, above the regular file directory. Clicking an entry in **Open tabs** also selects it in the active pane. Files already shown as pins or search results are omitted from this open-tab list; files in the regular directory remain in it.
+- The sidebar lists open tabs after pinned notes and filename/content search results, above the regular file directory. Clicking an entry in **Open tabs** also selects it in the active pane. Every open tab remains in this list, including pinned notes and search matches. Notes also stay in their original file-tree locations and order when opened, selected, or pinned. Deleting a file removes all its listings and open tabs; deleting a folder does the same for every file inside it.
 - Use the top-bar Back/Forward buttons or `Alt+Left` / `Alt+Right` to move through the focused pane's document history. Closed documents are reopened from disk when revisited.
 - **File → Recent** reopens recently closed files. **Persist recent files** controls whether that history survives an app restart.
 
@@ -194,7 +194,13 @@ If the disk text differs from both the last saved version and your current text,
 
 Duplicate notifications for the same disk contents do not repeat a dismissed prompt, even after a temporary lock or read failure. A new disk revision or an explicit Save can ask again. If the file is deleted or cannot be read, the editor keeps its text, pauses autosave, and shows **Unavailable on disk** until it becomes readable again.
 
-On close, Bricriu asks about dirty tabs, attempts to save them, and—when applicable—attempts a Git checkpoint before exiting. Do not assume a successful window close is an independent backup.
+Closing a document, switching vaults, or closing Bricriu asks before discarding unsaved text or an unresolved disk change, even if there is no modified marker. **Discard changes** (or **Discard editor copy** for a disk conflict) discards the editor copy; it does not save it. Choose **Keep editing**, then save or use **Save As** to preserve a separate copy. If the document changes while a confirmation is open, the operation is cancelled. Closing and vault switching wait for you to retry after a save or file operation finishes.
+
+App shutdown may checkpoint already-saved vault changes. It does not automatically save buffers that you chose to discard. Vault switches reset cached editor text and ignore late file-open results from the previous vault. Session restore remembers open paths and editor modes, not unsaved buffers: a crash, forced termination, or power loss before autosave can still lose edits. Git checkpoints are not an independent backup and do not cover outside files.
+
+Saves compare the current disk text with the tab's saved baseline and stop on a mismatch. Markdown conflicts inside the vault produce separate, numbered `.track-merge` copies so a later conflict cannot replace an earlier recovery copy. Outside files and other document formats still require **Save As** to preserve a conflicting editor version. Concurrent writes from another application can race the final filesystem replacement; these checks are not a guarantee against all simultaneous writers.
+
+Opening the same file again in the same editor mode selects its existing tab, including canonical path aliases, without replacing unsaved text. Markdown and Canvas views share their source buffer. Track mode is a separate working version and can conflict with other views; its comments and review metadata count as unsaved work. Saving a Track document outside the vault exports a text copy and keeps the original Track tab open so its comments and snapshots are retained. If saved Track metadata differs from the Markdown file, Track opening stops and keeps both versions for reconciliation.
 
 ## Search
 
@@ -204,7 +210,7 @@ The sidebar has two separate searches:
 - **Content** scans supported note text in the current vault.
 - **Search filtered files only** limits content search to files currently matching the path filter.
 
-Content search is deliberately non-indexed and is limited to a bounded result set. Clicking a result opens the note at the matching text and highlights visible occurrences.
+Both searches show the most recently modified notes first. Filename results retain their folder structure, with folders ordered by their newest matching note. Content search is deliberately non-indexed and is limited to a bounded result set, keeping the newest matches first. Clicking a result opens the note at the matching text and highlights visible occurrences.
 
 ## Wiki links and backlinks
 
