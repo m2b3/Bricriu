@@ -102,6 +102,7 @@ Treat delete as permanent unless you have independently confirmed recovery throu
 - **Close pane** and **Close split** remove a pane without closing its document tab. Closing a document leaves the other pane unchanged; an empty pane stays available for another document.
 - Switch the focused pane's document with `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown`, `Ctrl+[`, or `Ctrl+]` (use `Cmd` where the platform maps it). `Ctrl+Tab` moves right and `Ctrl+Shift+Tab` moves left, wrapping at either end.
 - The sidebar lists open tabs after pinned notes and filename/content search results, above the regular file directory. Clicking an entry in **Open tabs** also selects it in the active pane. Every open tab remains in this list, including pinned notes and search matches. Notes also stay in their original file-tree locations and order when opened, selected, or pinned. Deleting a file removes all its listings and open tabs; deleting a folder does the same for every file inside it.
+- Hover over an **Open tabs** row, or focus it with the keyboard, to **pin / unpin**, **rename**, or **delete** its file. Rename and delete use the same unsaved-edit prompts as the file tree. These file actions are disabled for files outside the current vault.
 - Use the top-bar Back/Forward buttons or `Alt+Left` / `Alt+Right` to move through the focused pane's document history. Closed documents are reopened from disk when revisited.
 - **File → Recent** reopens recently closed files. **Persist recent files** controls whether that history survives an app restart.
 
@@ -210,7 +211,11 @@ The sidebar has two separate searches:
 - **Content** scans supported note text in the current vault.
 - **Search filtered files only** limits content search to files currently matching the path filter.
 
-Both searches show the most recently modified notes first. Filename results retain their folder structure, with folders ordered by their newest matching note. Content search is deliberately non-indexed and is limited to a bounded result set, keeping the newest matches first. Clicking a result opens the note at the matching text and highlights visible occurrences.
+Both searches default to **Newest first**, using the file's last-modified date. The **Sort results** dropdown beside **Search filtered files only** also offers **Oldest first**, **Most occurrences**, and **Filename A–Z**. Choose an order before typing a query or change it after results appear; displayed results reorder immediately and content search refreshes to include the best matches for that order.
+
+For content searches, **Most occurrences** counts every case-insensitive occurrence in each file, including repeats on the same line and matches beyond the displayed snippets. Results from the same file stay in line order. Hover over a result to see its total occurrence count. Filename searches count occurrences in matching paths and retain their folder structure; folders rank by their newest/oldest matching note, total path occurrences, or folder name, according to the selected order.
+
+Content search is deliberately non-indexed and shows up to 80 matching lines, applying the selected order before that limit. Sorting by occurrences scans all files in the search scope and may take longer on large vaults. Clicking a result opens the note at the matching text and highlights visible occurrences.
 
 ## Wiki links and backlinks
 

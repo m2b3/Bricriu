@@ -39,7 +39,7 @@ function harness(session = null) {
     splitOpenRef: { current: false }, recentPathsRef: { current: [] },
     touchedPathsRef: { current: new Set() }, setTouchedPaths() {},
     privatePassword: '', privatePasswordPath: '', privatePasswordOpen: false, privatePasswordBusy: false,
-    contentQuery: '', contentUsesFileFilter: false, filteredFilePaths: [],
+    contentQuery: '', contentUsesFileFilter: false, filteredFilePaths: [], searchSort: 'newest',
     contentSearchVersionRef: { current: 0 },
     tabs: [], activeId: null, splitId: null, latestBodiesRef: { current: new Map() },
     profile: { persistRecentFiles: true, closeMarkdownBeforeTrack: false }, currentPathsCaseSensitive: false,

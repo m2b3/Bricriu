@@ -4,20 +4,19 @@ mod document_io;
 mod external_watch;
 mod git_checkpoint;
 mod private_vault;
+mod search;
 mod startup;
 
 use document_io::replace_file;
-use grep_matcher::Matcher;
-use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkBuilder;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+use search::{ContentMatch, SearchSort};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
     borrow::Cow,
-    cmp::{Ordering, Reverse},
+    cmp::Ordering,
     collections::{hash_map::DefaultHasher, BTreeMap},
     env, fs,
     hash::{Hash, Hasher},
@@ -183,15 +182,6 @@ struct TrackState {
     resolved_changes: Vec<String>,
     comments: Vec<serde_json::Value>,
     updated_at: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ContentMatch {
-    path: String,
-    line_number: usize,
-    line_text: String,
-    offset: usize,
 }
 
 #[derive(Serialize)]
@@ -1089,6 +1079,7 @@ fn search_content(
     query: String,
     paths: Option<Vec<String>>,
     limit: Option<usize>,
+    sort: Option<SearchSort>,
 ) -> Result<Vec<ContentMatch>, String> {
     let query = query.trim().to_string();
     if query.is_empty() {
@@ -1097,8 +1088,8 @@ fn search_content(
 
     let root = current_root(&state)?;
     let private_ready = private_vault_is_ready(&state)?;
-    let mut files = match paths {
-        Some(paths) if !paths.is_empty() => paths
+    let files = match paths {
+        Some(paths) => paths
             .into_iter()
             .filter(|path| private_ready || !private_vault::is_plaintext_relative_path(path))
             .map(|path| resolve_safe(&root, &path))
@@ -1108,38 +1099,13 @@ fn search_content(
             .collect::<Vec<_>>(),
         _ => collect_note_files(&root, private_ready)?,
     };
-    // Search newest files first so the result limit retains the most recent matches.
-    files.sort_by_cached_key(|path| {
-        let updated_at = fs::metadata(path).as_ref().map(modified_ms).unwrap_or(0);
-        (Reverse(updated_at), path.clone())
-    });
-
-    let mut matches = Vec::new();
-    let max = limit.unwrap_or(80).clamp(1, 250);
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(true)
-        .line_terminator(Some(b'\n'))
-        .build(&regex::escape(&query))
-        .map_err(|err| format!("Could not build search matcher: {err}"))?;
-    for file in files {
-        if matches.len() >= max {
-            break;
-        }
-        let rel = to_posix_relative(&root, &file)?;
-        let mut sink = NoteSearchSink {
-            matcher: &matcher,
-            rel_path: rel,
-            out: &mut matches,
-            limit: max,
-        };
-        let _ = SearcherBuilder::new()
-            .line_number(true)
-            .multi_line(false)
-            .build()
-            .search_path(&matcher, &file, &mut sink);
-    }
-
-    Ok(matches)
+    search::search_files(
+        &root,
+        files,
+        &query,
+        limit.unwrap_or(80).clamp(1, 250),
+        sort.unwrap_or_default(),
+    )
 }
 
 #[tauri::command]
@@ -2455,47 +2421,6 @@ fn normalize_wiki_label(label: &str) -> String {
         .replace('\\', "/")
         .trim()
         .to_lowercase()
-}
-
-struct NoteSearchSink<'a> {
-    matcher: &'a RegexMatcher,
-    rel_path: String,
-    out: &'a mut Vec<ContentMatch>,
-    limit: usize,
-}
-
-impl Sink for NoteSearchSink<'_> {
-    type Error = std::io::Error;
-
-    fn matched(
-        &mut self,
-        _searcher: &grep_searcher::Searcher,
-        mat: &SinkMatch<'_>,
-    ) -> Result<bool, Self::Error> {
-        if self.out.len() >= self.limit {
-            return Ok(false);
-        }
-
-        let bytes = mat.bytes();
-        let range = self
-            .matcher
-            .find(bytes)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
-        let Some(range) = range else {
-            return Ok(true);
-        };
-        let line_text = String::from_utf8_lossy(bytes)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        self.out.push(ContentMatch {
-            path: self.rel_path.clone(),
-            line_number: mat.line_number().unwrap_or(0) as usize,
-            line_text: collapse_whitespace(&line_text).chars().take(220).collect(),
-            offset: mat.absolute_byte_offset() as usize + range.start(),
-        });
-
-        Ok(self.out.len() < self.limit)
-    }
 }
 
 struct GitRun {

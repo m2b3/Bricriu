@@ -52,6 +52,7 @@ import { collectMarkdownHeadings, findHeadingOffset, slugifyHeading } from './ma
 import { markdownToTiptap, tiptapToMarkdown } from './track/markdown'
 import { resolveWikiDocumentPath } from './wikiPaths'
 import { createExternalChangeMonitor } from './externalChanges'
+import { compareSearchFiles, countPathOccurrences, sortContentMatches, type ContentMatch, type SearchSort } from './searchResults'
 import { applyAppearance, MAX_THEME_BYTES, parseThemeFile, readAppearance, saveAppearance, type Appearance, type AppTheme } from './appearance'
 import type { PreviewFollowRequest } from './preview/sourceNavigation'
 import type { CalendarEvent } from './calendar/CalendarView'
@@ -82,6 +83,7 @@ type TreeEntry = {
   children: TreeEntry[]
   hiddenChildren?: TreeEntry[]
   updatedAt?: number
+  occurrences?: number
   size?: number
 }
 
@@ -148,13 +150,6 @@ type PdfExportResult = {
 }
 
 type TypstPreviewFormat = 'svg' | 'html'
-
-type ContentMatch = {
-  path: string
-  lineNumber: number
-  lineText: string
-  offset: number
-}
 
 type BacklinkMatch = {
   path: string
@@ -372,6 +367,7 @@ function App(): JSX.Element {
   const [privatePasswordBusy, setPrivatePasswordBusy] = useState(false)
   const [activeSearchView, setActiveSearchView] = useState<SearchView>('file')
   const [contentUsesFileFilter, setContentUsesFileFilter] = useState(false)
+  const [searchSort, setSearchSort] = useState<SearchSort>('newest')
   const [contentMatches, setContentMatches] = useState<ContentMatch[]>([])
   const [backlinks, setBacklinks] = useState<BacklinkMatch[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
@@ -2945,9 +2941,9 @@ function App(): JSX.Element {
   const filteredTree = useMemo(
     () => {
       const filtered = filterTree(tree, fileQuery, searchRevealedFolders, pinnedPaths)
-      return fileQuery.trim() ? sortSearchTree(filtered) : filtered
+      return fileQuery.trim() ? sortSearchTree(filtered, searchSort, fileQuery) : filtered
     },
-    [fileQuery, pinnedPaths, searchRevealedFolders, tree]
+    [fileQuery, pinnedPaths, searchRevealedFolders, searchSort, tree]
   )
 
   const newNoteSimilarPaths = useMemo(() => {
@@ -2985,6 +2981,10 @@ function App(): JSX.Element {
     [focusedMarkdownPath, tree]
   )
   const filteredFilePaths = useMemo(() => collectFilePaths(filteredTree), [filteredTree])
+  const sortedContentMatches = useMemo(
+    () => sortContentMatches(contentMatches, searchSort),
+    [contentMatches, searchSort]
+  )
   const showingContentSearch = activeSearchView === 'content' && contentQuery.trim().length > 0
   const showingFilenameResults = !showingContentSearch && fileQuery.trim().length > 0 && filteredFilePaths.length > 0
 
@@ -3003,6 +3003,7 @@ function App(): JSX.Element {
         const matches = await invoke<ContentMatch[]>('search_content', {
           query: contentQuery,
           paths: contentUsesFileFilter ? filteredFilePaths : null,
+          sort: searchSort,
           limit: 80
         })
         if (!cancelled && searchVersion === contentSearchVersionRef.current) {
@@ -3019,7 +3020,7 @@ function App(): JSX.Element {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [contentQuery, contentUsesFileFilter, filteredFilePaths, vault])
+  }, [contentQuery, contentUsesFileFilter, filteredFilePaths, searchSort, vault])
 
   useEffect(() => {
     if (!vault || !activePath || activeTab?.outOfVault || !isMarkdownPath(activePath) || !showBacklinks) {
@@ -3252,8 +3253,12 @@ function App(): JSX.Element {
     <OpenTabsList
       tabs={tabs}
       activeId={activeTab?.id ?? null}
+      pinnedPaths={pinnedPaths}
       isDirty={isTabDirty}
       onSelect={selectFocusedTab}
+      onTogglePin={togglePinnedPath}
+      onRenameFile={(path) => void renameNoteAction(path)}
+      onDeleteFile={(path) => void deleteNoteAction(path)}
     />
   )
 
@@ -3374,14 +3379,30 @@ function App(): JSX.Element {
               spellCheck={false}
             />
           </label>
-          <label className="inline-check">
-            <input
-              type="checkbox"
-              checked={contentUsesFileFilter}
-              onChange={(event) => setContentUsesFileFilter(event.target.checked)}
-            />
-            <span>Search filtered files only</span>
-          </label>
+          <div className="search-options">
+            <label className="inline-check">
+              <input
+                type="checkbox"
+                checked={contentUsesFileFilter}
+                onChange={(event) => setContentUsesFileFilter(event.target.checked)}
+              />
+              <span>Search filtered files only</span>
+            </label>
+            <label className="search-sort">
+              <span>Sort results</span>
+              <select
+                aria-label="Sort search results"
+                title="Sort by last-modified date, occurrences, or filename"
+                value={searchSort}
+                onChange={(event) => setSearchSort(event.target.value as SearchSort)}
+              >
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="occurrences">Most occurrences</option>
+                <option value="filename">Filename A–Z</option>
+              </select>
+            </label>
+          </div>
         </section>
 
         <section className="tree-panel">
@@ -3397,7 +3418,7 @@ function App(): JSX.Element {
           />
           {showingContentSearch && contentMatches.length > 0 && (
             <SearchResults
-              matches={contentMatches}
+              matches={sortedContentMatches}
               searching={searching}
               activePath={activePath}
               onOpen={openSearchMatch}
@@ -3407,7 +3428,7 @@ function App(): JSX.Element {
           {showingContentSearch ? (
             contentMatches.length === 0 && (
               <SearchResults
-                matches={contentMatches}
+                matches={sortedContentMatches}
                 searching={searching}
                 activePath={activePath}
                 onOpen={openSearchMatch}
@@ -6944,13 +6965,21 @@ function TabStrip({
 function OpenTabsList({
   tabs,
   activeId,
+  pinnedPaths,
   isDirty,
-  onSelect
+  onSelect,
+  onTogglePin,
+  onRenameFile,
+  onDeleteFile
 }: {
   tabs: OpenTab[]
   activeId: string | null
+  pinnedPaths: Set<string>
   isDirty: (tab: OpenTab) => boolean
   onSelect: (id: string) => void
+  onTogglePin: (path: string) => void
+  onRenameFile: (path: string) => void
+  onDeleteFile: (path: string) => void
 }): JSX.Element | null {
   if (tabs.length === 0) return null
   return (
@@ -6959,22 +6988,60 @@ function OpenTabsList({
         Open tabs <span>{tabs.length}</span>
       </h2>
       <div className="open-tabs-list">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={tab.id === activeId ? 'tree-row active' : 'tree-row'}
-            aria-current={tab.id === activeId ? 'true' : undefined}
-            onClick={() => onSelect(tab.id)}
-            title={tabLabel(tab)}
-          >
-            <span className="tree-icon">{fileIcon(tab.path)}</span>
-            <span className="open-tab-title">{tabLabel(tab)}</span>
-            {tab.outOfVault && <span className="tab-outside" aria-label="Outside vault">OUT</span>}
-            {isDirty(tab) && <span className="tab-dirty" aria-label="Modified" />}
-            {tab.externalStatus && <span className="tab-external" aria-label={tab.externalStatus} />}
-          </button>
-        ))}
+        {tabs.map((tab) => {
+          const pinned = !tab.outOfVault && hasPath(pinnedPaths, tab.path)
+          const actionsUnavailable = tab.outOfVault === true
+          const unavailableTitle = 'File actions are available for notes inside the current vault'
+          return (
+            <div
+              key={tab.id}
+              className={`tree-row open-tab-row${tab.id === activeId ? ' active' : ''}${pinned ? ' pinned' : ''}`}
+            >
+              <button
+                type="button"
+                className="open-tab-select"
+                aria-current={tab.id === activeId ? 'true' : undefined}
+                onClick={() => onSelect(tab.id)}
+                title={tabLabel(tab)}
+              >
+                <span className="tree-icon">{fileIcon(tab.path)}</span>
+                <span className="open-tab-title">{tabLabel(tab)}</span>
+                {tab.outOfVault && <span className="tab-outside" aria-label="Outside vault">OUT</span>}
+                {isDirty(tab) && <span className="tab-dirty" aria-label="Modified" />}
+                {tab.externalStatus && <span className="tab-external" aria-label={tab.externalStatus} />}
+              </button>
+              <span className="tree-actions open-tab-actions" title={actionsUnavailable ? unavailableTitle : undefined}>
+                <button
+                  type="button"
+                  disabled={actionsUnavailable}
+                  aria-label={`${pinned ? 'Unpin' : 'Pin'} ${tab.path}`}
+                  title={actionsUnavailable ? unavailableTitle : pinned ? 'Unpin note' : 'Pin note'}
+                  onClick={() => onTogglePin(tab.path)}
+                >
+                  {pinned ? 'unpin' : 'pin'}
+                </button>
+                <button
+                  type="button"
+                  disabled={actionsUnavailable}
+                  aria-label={`Rename ${tab.path}`}
+                  title={actionsUnavailable ? unavailableTitle : 'Rename note'}
+                  onClick={() => onRenameFile(tab.path)}
+                >
+                  rename
+                </button>
+                <button
+                  type="button"
+                  disabled={actionsUnavailable}
+                  aria-label={`Delete ${tab.path}`}
+                  title={actionsUnavailable ? unavailableTitle : 'Delete note'}
+                  onClick={() => onDeleteFile(tab.path)}
+                >
+                  delete
+                </button>
+              </span>
+            </div>
+          )
+        })}
       </div>
     </section>
   )
@@ -7338,7 +7405,7 @@ function SearchResults({
           type="button"
           className={activePath != null && samePath(activePath, match.path) ? 'result-row active' : 'result-row'}
           onClick={() => onOpen(match)}
-          title={`${match.path}:${match.lineNumber}`}
+          title={`${match.path}:${match.lineNumber} — ${match.occurrences ?? 0} occurrences in file`}
         >
           <span className="result-path">{match.path}</span>
           <span className="result-line">{match.lineNumber}</span>
@@ -7386,17 +7453,21 @@ function filterTree(
   })
 }
 
-function sortSearchTree(entries: TreeEntry[]): TreeEntry[] {
+function sortSearchTree(entries: TreeEntry[], sort: SearchSort = 'newest', query = ''): TreeEntry[] {
   return entries
     .map((entry) => {
-      if (entry.kind === 'file') return entry
-      const children = sortSearchTree(entry.children)
-      // Rank each folder by its newest matching descendant.
-      return { ...entry, children, updatedAt: children[0]?.updatedAt ?? 0 }
+      if (entry.kind === 'file') return { ...entry, occurrences: countPathOccurrences(entry.path, query) }
+      const children = sortSearchTree(entry.children, sort, query)
+      // Date ordering uses the first matching descendant; occurrence ordering
+      // ranks folders by the total matches in their visible descendant paths.
+      return {
+        ...entry,
+        children,
+        updatedAt: children[0]?.updatedAt ?? 0,
+        occurrences: children.reduce((total, child) => total + (child.occurrences ?? 0), 0)
+      }
     })
-    .sort((left, right) =>
-      (right.updatedAt ?? 0) - (left.updatedAt ?? 0) || left.path.localeCompare(right.path)
-    )
+    .sort((left, right) => compareSearchFiles(left, right, sort))
 }
 
 function countFiles(entries: TreeEntry[]): number {

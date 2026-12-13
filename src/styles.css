@@ -714,6 +714,34 @@ input:focus {
   gap: 7px;
 }
 
+.search-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.search-options .inline-check {
+  flex: 1 1 130px;
+}
+
+.search-sort {
+  flex: 0 1 135px;
+  min-width: 0;
+}
+
+.search-sort select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  padding: 6px 2px;
+}
+
 .inline-check input {
   width: 14px;
   min-width: 14px;
@@ -911,6 +939,40 @@ input:focus {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.open-tab-select {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  align-items: center;
+  gap: 7px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  text-align: left;
+}
+
+.open-tab-row:focus-within .tree-actions {
+  display: flex;
+}
+
+.open-tab-actions button {
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 4px;
+}
+
+.open-tab-actions button:hover:not(:disabled),
+.open-tab-actions button:focus-visible {
+  background: var(--hover-strong-bg);
+  color: var(--text);
 }
 
 .sidebar-footer {

@@ -50,7 +50,7 @@ function harness({ answers = [], deleteError, refreshError, deleteResult, search
     currentPathsCaseSensitive: caseSensitive,
     tabsRef: { current: tabs }, splitIdRef: { current: state.splitId },
     contentSearchVersionRef: { current: 0 },
-    vault: {}, contentQuery: 'match', contentUsesFileFilter: false, filteredFilePaths: [],
+    vault: {}, contentQuery: 'match', contentUsesFileFilter: false, filteredFilePaths: [], searchSort: 'newest',
     isTabDirty: (tab) => tab.body !== tab.savedBody,
     async confirmAction(message) { prompts.push(message); return answers.length ? answers.shift() : true },
     async invoke(command, payload) {
